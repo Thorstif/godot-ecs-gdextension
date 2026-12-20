@@ -149,10 +149,32 @@ w.add_native_system(&"drag", &"drag_vec2", [&"v"], [], [], [&"move"], PackedFloa
 - Term types are `int32_t`, `int64_t`, `float`, `sim::Vec2` and `sim::Vec3`, matching I32, I64, F32, VEC2_F32 and VEC3_F32. A kernel takes 1 to 8 terms and up to 64 float parameters. `col<I>()` is `T*` for write terms and `const T*` for read terms, valid for that call only. `rows.ids()` gives the rows' entity tokens.
 - add_native_system checks the kernel name, column count and kinds, distinct columns and the parameter count at registration, and the native side checks them again on every run. Write terms count as the system's writes. The optional required, excluded and after arguments work as for script systems.
 - A step crosses the bridge once per native system, then the kernel runs once per nonempty matching table. Kernels make no Godot calls and no per-row allocations, keep no pointers and cannot change structure. Use script systems and commands for spawns and component changes.
-- Built-in kernels: move_f32/vec2/vec3 (position, velocity), orbit_f32/vec2/vec3 (position, velocity, unit spring), damp_f32/vec2/vec3 (velocity, one parameter: rate per second) and copy_f32/vec2/vec3 (target, source). EcsWorld.native_systems() lists every available name. If two kernels share a name, all of them are disabled and the extension prints an error at load. If no kernels registered at all, it prints that too.
+- Built-in kernels: move_f32/vec2/vec3 (position, velocity), orbit_f32/vec2/vec3 (position, velocity, unit spring), damp_f32/vec2/vec3 (velocity, one parameter: rate per second), copy_f32/vec2/vec3 (target, source) and separate_vec2/vec3 (velocity, position; parameters radius and strength; one grid, see [Spatial grids](#spatial-grids)). EcsWorld.native_systems() lists every available name. If two kernels share a name, all of them are disabled and the extension prints an error at load. If no kernels registered at all, it prints that too.
 - Kernels that feed parity checks should use plain multiply and add. The builds forbid FMA contraction, but std::fma, fast-math and transcendental functions can still differ across platforms.
 
 See systems/README.md for the full rules and a multi-term example.
+
+## Spatial grids
+
+A grid answers "which entities are near this point?" without checking every pair. It is rebuilt natively as a system of its own each step, so the systems after it see this step's positions.
+
+```gdscript
+# Before freeze(). Cell size about the usual query radius works well.
+world.add_grid(&"ships", &"position", 50.0, [], [], [&"move"], &"team")
+# A native kernel that queries it: one grid label per grid the kernel declares.
+world.add_native_system(&"spread", &"separate_vec2", [&"velocity", &"position"],
+    [], [], [], PackedFloat32Array([40.0, 5.0]), [&"ships"])
+
+# From script, at any time: nearest first, ties broken by id.
+var enemies := world.nearby(&"ships", Vector2(100, 0), 300.0, {"other_key": 1, "limit": 5})
+```
+
+- add_grid(label, pos, cell, required, excluded, after, key) indexes every row with pos (a VEC2_F32 or VEC3_F32 column) plus required and none of excluded. key optionally names an I32 column, such as a team, that queries can filter on. The label is also the system's label, so other systems can order themselves after it. Up to 16 grids per world.
+- A native system that binds a grid always runs after that grid's rebuild. Define the grid first.
+- nearby(label, point, radius, options) takes a Vector2 for a 2D grid or a Vector3 for 3D. The boundary is included. Options: limit (keep the nearest n), key (only that key value) and other_key (only other values). update_grid(label) rebuilds immediately, for example right after spawning outside a step; querying a grid that was never built is an error.
+- The grid is a snapshot. Between rebuilds it keeps the positions, keys and ids it was built with; nearby() leaves out entities destroyed since. Entities with a non-finite coordinate are left out.
+- In C++, a kernel takes a fourth Grids argument and declares how many grids it uses: grids[0].near(position, radius, [&](const sim::Neighbor &n) { ... }) visits every hit with its id, position, key and squared distance, in a fixed order for a given world history. See systems/README.md and separate() in src/builtin_systems.cpp.
+- Cost on Windows x64 (MSVC), with about 8 neighbours per query: a rebuild takes about 0.15 ms at 10k entities and 0.8 ms at 50k. Rebuild plus separation takes about 1.7 ms at 10k and 10 ms at 50k. benchmark.gd reports both.
 
 ## Script systems
 
@@ -205,7 +227,7 @@ Every push to main that passes CI publishes the web export to GitHub Pages at ht
 
 ## Scope and release status
 
-The current build passed all 89 Godot checks on Windows x64 (MSVC), and CI runs the full suite on Linux x86-64 and both numerical fixtures in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the earlier Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities; the dense-only web build has not been rechecked on a phone. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a debug inspector, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
+The current build passed all 107 Godot checks on Windows x64 (MSVC), and CI runs the full suite on Linux x86-64 and both numerical fixtures in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the earlier Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities; the dense-only web build has not been rechecked on a phone. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a debug inspector, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling of transforms, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
 
 See VALIDATION.txt for recorded local results.
 

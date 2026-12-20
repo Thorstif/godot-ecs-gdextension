@@ -15,7 +15,21 @@
 // never changes. Scripts bind kernel terms to named columns with
 // EcsWorld.add_native_system(). Kernels must not call Godot, allocate per row
 // or keep pointers past the call.
+//
+// A kernel that takes a fourth Grids argument and declares a grid count can
+// query spatial grids that the script binds (see grid.hpp):
+//
+//     static const sim::Registrar count_near{"count_near",
+//         [](sim::Rows<sim::Write<int32_t>, sim::Read<sim::Vec2>> rows, float, sim::Params p, sim::Grids g) {
+//             auto n = rows.col<0>();
+//             auto pos = rows.col<1>();
+//             for (size_t i = 0; i < rows.size(); ++i) {
+//                 n[i] = 0;
+//                 g[0].near(pos[i], p[0], [&](const sim::Neighbor &) { ++n[i]; });
+//             }
+//         }, 1, 1};
 #include "world.hpp"
+#include "grid.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,10 +37,6 @@
 #include <type_traits>
 
 namespace sim {
-
-// Script-visible value types. Layouts are fixed by World's column widths.
-struct Vec2 { float x, y; };
-struct Vec3 { float x, y, z; };
 
 template<class T> struct kind_of { static constexpr int value = -1; };
 template<> struct kind_of<int32_t> { static constexpr int value = I32; };
@@ -44,9 +54,10 @@ constexpr int MAX_KERNELS = 256;
 constexpr int MAX_PARAMS = 64;
 constexpr int MAX_PROBLEMS = MAX_KERNELS;
 constexpr size_t MAX_NAME = 127; // UTF-8 bytes; the bridge looks names up in a 128-byte buffer.
+constexpr int MAX_KERNEL_GRIDS = 4;
 
 // Why a registration failed. A duplicate name disables every kernel with that name.
-enum Problem { NO_PROBLEM, DUPLICATE_NAME, BAD_PARAMS, REGISTRY_FULL, EMPTY_NAME, LONG_NAME };
+enum Problem { NO_PROBLEM, DUPLICATE_NAME, BAD_PARAMS, REGISTRY_FULL, EMPTY_NAME, LONG_NAME, BAD_GRIDS };
 
 struct Term { int kind; bool write; };
 
@@ -56,6 +67,14 @@ struct Params {
     size_t count = 0;
     float operator[](size_t i) const { return data[i]; }
     size_t size() const { return count; }
+};
+
+// The grids bound to a kernel, in binding order, built and read-only for the call.
+struct Grids {
+    const Grid *const *items = nullptr;
+    int count = 0;
+    const Grid &operator[](int i) const { return *items[i]; }
+    int size() const { return count; }
 };
 
 template<class TermT> constexpr bool valid_term() {
@@ -98,8 +117,10 @@ struct Kernel {
     Term terms[MAX_TERMS]{};
     int term_count = 0;
     int param_count = 0;
+    int grid_count = 0;
+    bool takes_grids = false;
     ErasedFn fn = nullptr;
-    void (*invoke)(ErasedFn, const Block &, const int *, float, Params) = nullptr;
+    void (*invoke)(ErasedFn, const Block &, const int *, float, Params, Grids) = nullptr;
     bool enabled = true;
 };
 
@@ -145,6 +166,10 @@ public:
             return -1;
         }
         if (k.param_count < 0 || k.param_count > MAX_PARAMS) { note(k.name, BAD_PARAMS); return -1; }
+        if (k.grid_count < 0 || k.grid_count > MAX_KERNEL_GRIDS || (k.grid_count && !k.takes_grids)) {
+            note(k.name, BAD_GRIDS);
+            return -1;
+        }
         if (count_ == MAX_KERNELS) { note(k.name, REGISTRY_FULL); return -1; }
         items_[count_] = k;
         items_[count_].enabled = true;
@@ -177,14 +202,23 @@ template<class F> struct kernel_traits : kernel_traits<decltype(&F::operator())>
 template<class... Ts> struct kernel_traits<void (*)(Rows<Ts...>, float, Params)> {
     using rows = Rows<Ts...>;
     using pointer = void (*)(Rows<Ts...>, float, Params);
+    static constexpr bool grids = false;
+};
+template<class... Ts> struct kernel_traits<void (*)(Rows<Ts...>, float, Params, Grids)> {
+    using rows = Rows<Ts...>;
+    using pointer = void (*)(Rows<Ts...>, float, Params, Grids);
+    static constexpr bool grids = true;
 };
 template<class C, class... Ts> struct kernel_traits<void (C::*)(Rows<Ts...>, float, Params) const>
     : kernel_traits<void (*)(Rows<Ts...>, float, Params)> {};
+template<class C, class... Ts> struct kernel_traits<void (C::*)(Rows<Ts...>, float, Params, Grids) const>
+    : kernel_traits<void (*)(Rows<Ts...>, float, Params, Grids)> {};
 
 // Registers a kernel when constructed. Use one static instance per kernel.
+// grid_count (0 to 4) needs a kernel that takes Grids as its fourth argument.
 struct Registrar {
     int id;
-    template<class F> Registrar(const char *name, F fn, int param_count = 0) {
+    template<class F> Registrar(const char *name, F fn, int param_count = 0, int grid_count = 0) {
         using Traits = kernel_traits<F>;
         using R = typename Traits::rows;
         using P = typename Traits::pointer;
@@ -194,9 +228,12 @@ struct Registrar {
         R::describe(k.terms);
         k.term_count = R::count;
         k.param_count = param_count;
+        k.grid_count = grid_count;
+        k.takes_grids = Traits::grids;
         k.fn = reinterpret_cast<ErasedFn>(pointer);
-        k.invoke = [](ErasedFn f, const Block &b, const int *fields, float dt, Params p) {
-            reinterpret_cast<P>(f)(R(b, fields), dt, p);
+        k.invoke = [](ErasedFn f, const Block &b, const int *fields, float dt, Params p, Grids g) {
+            if constexpr (Traits::grids) reinterpret_cast<P>(f)(R(b, fields), dt, p, g);
+            else reinterpret_cast<P>(f)(R(b, fields), dt, p);
         };
         id = Registry::get().add(k);
     }
@@ -216,14 +253,31 @@ inline int decode_fields(int64_t code, int *fields) {
     return n;
 }
 
+// Bridge encoding of grid bindings: 8 bits per grid index, count in bits 32-35.
+inline int64_t encode_grids(const int *grids, int n) {
+    int64_t code = int64_t(n) << 32;
+    for (int j = 0; j < n; ++j) code |= int64_t(grids[j] & 255) << (8 * j);
+    return code;
+}
+inline int decode_grids(int64_t code, int *grids) {
+    if (code < 0 || (code >> 36)) return -1;
+    int n = int((code >> 32) & 15);
+    if (n > MAX_KERNEL_GRIDS) return -1;
+    for (int j = 0; j < n; ++j) grids[j] = int((code >> (8 * j)) & 255);
+    return n;
+}
+
 // Validates the binding, then calls the kernel once per nonempty matching table.
 // Columns join the required set. Returns false without running on any mismatch.
+// Every bound grid must be configured over this world and built.
 inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask required,
-                       Mask exclude, float dt, Params params) {
+                       Mask exclude, float dt, Params params, Grids grids = {}) {
     const Kernel *k = Registry::get().at(id);
     if (!k || n != k->term_count || params.count != size_t(k->param_count) ||
-        (params.count && !params.data))
+        (params.count && !params.data) || grids.count != k->grid_count || (grids.count && !grids.items))
         return false;
+    for (int j = 0; j < grids.count; ++j)
+        if (!grids.items[j] || !grids.items[j]->built()) return false;
     Mask columns = 0;
     for (int j = 0; j < n; ++j) {
         if (world.kind(fields[j]) != k->terms[j].kind || (columns & bit(fields[j]))) return false;
@@ -231,7 +285,7 @@ inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask 
     }
     if (!world.valid(required | exclude) || ((required | columns) & exclude)) return false;
     world.visit(required | columns, exclude, columns,
-                [&](const Block &b) { k->invoke(k->fn, b, fields, dt, params); });
+                [&](const Block &b) { k->invoke(k->fn, b, fields, dt, params, grids); });
     return true;
 }
 

@@ -20,6 +20,10 @@ constexpr size_t MAX_ROWS = (1u << 24) - 1;
 constexpr Mask bit(int i) { return Mask(1) << i; }
 using Bytes = unsigned char;
 
+// Script-visible vector types. Layouts are fixed by the column widths.
+struct Vec2 { float x, y; };
+struct Vec3 { float x, y, z; };
+
 struct Block {
     Mask mask;
     size_t count;

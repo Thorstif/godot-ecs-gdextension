@@ -143,6 +143,7 @@ func test_all():
 	test_batch_isolation()
 	test_bulk()
 	test_transforms()
+	test_grid()
 
 func test_native_kernels():
 	w = World.new()
@@ -295,4 +296,45 @@ func test_transforms():
 	check(w.transforms("p",[],[],{"previous":"q","facing":"d","scale":"k","alpha":0.5}) == PackedFloat32Array([0,-2,0,1,2,0,0,2]),"oriented interpolated transform")
 	check(w.transforms("p",[],[],{"nope":1}).is_empty() and w.last_error().begins_with("Unknown transform option") and w.transforms("p",[],[],{"previous":"k"}).is_empty() and w.last_error().begins_with("Invalid transform options") and w.transforms("p",[],[],{"previous":"q","alpha":2.0}).is_empty(),"transform option validation")
 	check(w.step(0.1) == OK and w.column("q") == PackedVector2Array([Vector2(2,4)]),"copy kernel")
+	w.close()
+
+func test_grid():
+	w = World.new()
+	w.define_value("p", World.VEC2_F32)
+	w.define_value("v", World.VEC2_F32)
+	w.define_value("team", World.I32)
+	w.define_value("q", World.VEC3_F32)
+	w.define_value("ghost", World.TAG)
+	check(w.add_grid("bad", "team", 1.0) != OK and w.add_grid("bad", "p", 0.0) != OK and w.add_grid("bad", "p", 1.0, [], [], [], "v") != OK,"grid definition validation")
+	check(w.add_grid("near", "p", 2.0, [], ["ghost"], [], "team") == OK,"grid")
+	check(w.add_grid("space", "q", 2.0) == OK,"3D grid")
+	check(w.add_native_system("push", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([2.0, 1.0])) != OK and w.last_error().contains("expects 1 grids"),"grid count checked")
+	check(w.add_native_system("push", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([2.0, 1.0]), ["nope"]) != OK and w.last_error().contains("Unknown grid"),"unknown grid")
+	# Registered after the grid without naming it in after: the grid binding orders it.
+	check(w.add_native_system("push", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([2.0, 1.0]), ["near"]) == OK,"grid kernel")
+	w.freeze()
+	var a: int = w.spawn({"p": Vector2(0, 0), "v": Vector2.ZERO, "team": 1})
+	var b: int = w.spawn({"p": Vector2(1, 0), "v": Vector2.ZERO, "team": 2})
+	var c: int = w.spawn({"p": Vector2(0, 3), "v": Vector2.ZERO, "team": 1})
+	var hidden: int = w.spawn({"p": Vector2(0.5, 0), "v": Vector2.ZERO, "team": 2, "ghost": true})
+	check(w.nearby("near", Vector2.ZERO, 5.0).is_empty() and w.last_error().contains("not built"),"query before build")
+	check(w.update_grid("near") == OK,"update grid")
+	check(w.nearby("near", Vector2.ZERO, 5.0) == PackedInt64Array([a, b, c]),"nearest first, excluded rows left out")
+	check(w.nearby("near", Vector2(0, 2.5), 5.0, {"limit": 1}) == PackedInt64Array([c]),"limit")
+	check(w.nearby("near", Vector2.ZERO, 5.0, {"key": 1}) == PackedInt64Array([a, c]) and w.nearby("near", Vector2.ZERO, 5.0, {"other_key": 1}) == PackedInt64Array([b]),"key filters")
+	check(w.nearby("near", Vector2.ZERO, 1.0) == PackedInt64Array([a, b]),"radius boundary included")
+	check(w.nearby("near", Vector3.ZERO, 5.0).is_empty() and w.nearby("near", Vector2.ZERO, 5.0, {"key": 1, "other_key": 2}).is_empty() and w.nearby("near", Vector2.ZERO, 5.0, {"limit": -1}).is_empty() and w.nearby("near", Vector2.ZERO, 5.0, {"radius": 1}).is_empty() and w.nearby("nope", Vector2.ZERO, 5.0).is_empty(),"query validation")
+	w.destroy(c)
+	check(w.nearby("near", Vector2.ZERO, 5.0) == PackedInt64Array([a, b]),"destroyed entities dropped from the snapshot")
+	check(w.step(1.0) == OK,"grid step")
+	var v: PackedVector2Array = w.column("v", [], ["ghost"])
+	var ids: PackedInt64Array = w.entities([], ["ghost"])
+	var push := {}
+	for i in ids.size():
+		push[ids[i]] = v[i]
+	check(push[a] == Vector2(-0.5, 0) and push[b] == Vector2(0.5, 0) and w.column("v", ["ghost"])[0] == Vector2.ZERO,"separation pushes neighbours apart")
+	var d: int = w.spawn({"q": Vector3(1, 2, 3)})
+	w.update_grid("space")
+	check(w.nearby("space", Vector3(1, 2, 2), 1.0) == PackedInt64Array([d]) and w.nearby("space", Vector2.ZERO, 5.0).is_empty(),"3D grid query")
+	check(hidden > 0,"hidden spawned")
 	w.close()

@@ -1,8 +1,10 @@
 #include "../gdextension_interface.h"
 #include "native.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <vector>
 
 // Small private ABI. The public, named methods live in ecs_world.gd.
 namespace {
@@ -86,6 +88,13 @@ const void *first_const(int kind,void *p){
     }
 }
 bool field_index(int64_t i){return i>=0 && i<MAX_FIELDS;}
+constexpr int MAX_GRIDS=16;
+// One SimStorage object: the world and the spatial grids defined over it.
+struct Instance {
+    World world;
+    std::vector<Grid> grids;
+    std::vector<Neighbor> found; // Script query scratch.
+};
 // Borrows a packed array argument of one exact type for the duration of a call.
 struct Packed {
     Type type;
@@ -123,9 +132,14 @@ double real(C p){
 // 19 run kernel, 20 kernel slot count, 21 kernel name, 22 registration problem by name,
 // 23 spawn many (mask, n, PackedInt64Array out), 24 put many (field, ids, values),
 // 25 erase many (ids), 26 first dead id index (ids), 27 transforms with options
-// (required, excluded, pos, prev, facing, scale, alpha FLOAT, PackedFloat32Array out).
+// (required, excluded, pos, prev, facing, scale, alpha FLOAT, PackedFloat32Array out),
+// 28 kernel grid count, 29 define grid (pos, key or -1, required, excluded, cell FLOAT),
+// 30 build grid, 31 query grid (grid, key mode 0 any / 1 equal / 2 differ, key,
+// limit or 0, point VECTOR3, radius FLOAT) returning the hit count, nearest first,
+// 32 take query hits (PackedInt64Array sized to the count).
 void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExtensionCallError *error){
-    auto &world=*static_cast<World*>(instance);
+    auto &inst=*static_cast<Instance*>(instance);
+    auto &world=inst.world;
     *error={};
     auto reply=[&](int64_t v){
         variant_destroy(out);
@@ -133,12 +147,13 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     };
     if(argc<1 || variant_get_type(args[0])!=T(INT)) return reply(-1);
     auto op=integer(args[0]);
-    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,7,1,2,2,4,4,2,2,9};
+    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,8,1,2,2,4,4,2,2,9,2,6,2,7,2};
+    // Trailing non-integer arguments: packed arrays, floats, a Vector3 or a String.
+    constexpr int tails[]={0,0,0,0,0,0,1,1,1,1,0,0,1,1,0,1,0,0,0,2,0,0,1,1,2,1,1,2,0,1,0,2,1};
     constexpr int ops=int(sizeof(counts)/sizeof(counts[0]));
+    static_assert(sizeof(tails)==sizeof(counts),"one tail count per opcode");
     if(op<0 || op>=ops || argc!=counts[op]) return reply(-1);
-    // Trailing non-integer arguments: packed arrays, floats or a String.
-    const int trailing=op==19 || op==24 || op==27 ? 2 :
-        (op>=6 && op<=9) || op==12 || op==13 || op==15 || op==22 || op==23 || op==25 || op==26 ? 1 : 0;
+    const int trailing=tails[op];
     int64_t a[8]{};
     for(int j=1;j<argc-trailing;++j){
         if(variant_get_type(args[j])!=T(INT)) return reply(-1);
@@ -183,20 +198,25 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             return reply(k ? k->param_count : -1);
         }
         case 19: {
-            // id, required, excluded, encoded fields, dt, PackedFloat32Array params
-            int fields[MAX_TERMS];
-            int n=decode_fields(a[4],fields);
-            if(n<0 || variant_get_type(args[5])!=T(FLOAT) || variant_get_type(args[6])!=T(PACKED_FLOAT32_ARRAY))
+            // id, required, excluded, encoded fields, encoded grids, dt, PackedFloat32Array params
+            int fields[MAX_TERMS], grid_ids[MAX_KERNEL_GRIDS];
+            int n=decode_fields(a[4],fields), g=decode_grids(a[5],grid_ids);
+            if(n<0 || g<0 || variant_get_type(args[6])!=T(FLOAT) || variant_get_type(args[7])!=T(PACKED_FLOAT32_ARRAY))
                 return reply(0);
-            float dt=float(real(args[5]));
-            auto count=length(args[6]);
+            const Grid *bound[MAX_KERNEL_GRIDS];
+            for(int j=0;j<g;++j){
+                if(grid_ids[j]>=int(inst.grids.size())) return reply(0);
+                bound[j]=&inst.grids[grid_ids[j]];
+            }
+            float dt=float(real(args[6]));
+            auto count=length(args[7]);
             if(!std::isfinite(dt) || count<0 || count>MAX_PARAMS) return reply(0);
             Storage values;
-            get_variant_to_type_constructor(T(PACKED_FLOAT32_ARRAY))(&values,const_cast<V>(args[6]));
+            get_variant_to_type_constructor(T(PACKED_FLOAT32_ARRAY))(&values,const_cast<V>(args[7]));
             Params params;
             params.count=size_t(count);
             params.data=count ? static_cast<const float*>(first_const(F32,&values)) : nullptr;
-            bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params);
+            bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params,Grids{bound,g});
             variant_get_ptr_destructor(T(PACKED_FLOAT32_ARRAY))(&values);
             return reply(ok);
         }
@@ -240,6 +260,58 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             get_variant_from_type_constructor(packed[F32])(out,&buffer.s);
             return;
         }
+        case 28: {
+            auto k=Registry::get().at(a[1]);
+            return reply(k ? k->grid_count : -1);
+        }
+        case 29: {
+            if(!field_index(a[1]) || (a[2]!=-1 && !field_index(a[2])) || variant_get_type(args[5])!=T(FLOAT) ||
+               int(inst.grids.size())>=MAX_GRIDS)
+                return reply(-1);
+            Grid grid;
+            if(!grid.configure(world,int(a[1]),int(a[2]),a[3],a[4],float(real(args[5])))) return reply(-1);
+            inst.grids.push_back(std::move(grid));
+            return reply(int64_t(inst.grids.size())-1);
+        }
+        case 30:
+            return reply(a[1]>=0 && a[1]<int64_t(inst.grids.size()) ? inst.grids[a[1]].build(world) : -1);
+        case 31: {
+            inst.found.clear();
+            if(a[1]<0 || a[1]>=int64_t(inst.grids.size()) || a[2]<0 || a[2]>2 ||
+               a[3]<std::numeric_limits<int32_t>::min() || a[3]>std::numeric_limits<int32_t>::max() ||
+               a[4]<0 || variant_get_type(args[5])!=T(VECTOR3) || variant_get_type(args[6])!=T(FLOAT))
+                return reply(-1);
+            const Grid &grid=inst.grids[a[1]];
+            if(!grid.built()) return reply(-1);
+            float point[3];
+            get_variant_to_type_constructor(T(VECTOR3))(point,const_cast<V>(args[5]));
+            const float radius=float(real(args[6]));
+            const int mode=int(a[2]);
+            const int32_t key=int32_t(a[3]);
+            auto &found=inst.found;
+            // Entities destroyed since the last build are dropped; positions stay as built.
+            grid.near(point,radius,[&](const Neighbor &n){
+                if((mode==1 && n.key!=key) || (mode==2 && n.key==key) || world.mask(n.id)<0) return;
+                found.push_back(n);
+            });
+            std::sort(found.begin(),found.end(),[](const Neighbor &x,const Neighbor &y){
+                return x.d2<y.d2 || (x.d2==y.d2 && x.id<y.id);
+            });
+            if(a[4] && found.size()>uint64_t(a[4])) found.resize(size_t(a[4]));
+            return reply(int64_t(found.size()));
+        }
+        case 32: {
+            // Copies the last query's ids into a PackedInt64Array of exactly that size.
+            Packed ids(args[1],packed[I64]);
+            auto &found=inst.found;
+            if(!ids.ok || uint64_t(ids.n)!=found.size()) return reply(0);
+            Id *dst=ids.n ? static_cast<Id*>(first(I64,&ids.s)) : nullptr;
+            for(size_t i=0;i<found.size();++i) dst[i]=found[i].id;
+            found.clear();
+            variant_destroy(out);
+            get_variant_from_type_constructor(packed[I64])(out,&ids.s);
+            return;
+        }
         case 20: return reply(Registry::get().size());
         case 21: {
             auto k=Registry::get().at(a[1]);
@@ -279,7 +351,7 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
 void *create(void*,GDExtensionBool notify){
     Name parent("RefCounted"), type("SimStorage");
     void *obj=classdb_construct_object3(parent);
-    object_set_instance(obj,type,new World);
+    object_set_instance(obj,type,new Instance);
     if(notify){
         Name base("Object"), method("notification");
         auto mb=classdb_get_method_bind(base,method,4023243586LL);
@@ -290,7 +362,7 @@ void *create(void*,GDExtensionBool notify){
     }
     return obj;
 }
-void destroy(void*,void *p){delete static_cast<World*>(p);}
+void destroy(void*,void *p){delete static_cast<Instance*>(p);}
 // Kernels register from static constructors. Surface anything that went wrong
 // there, including a registry left empty because constructors never ran.
 void report_kernels(){

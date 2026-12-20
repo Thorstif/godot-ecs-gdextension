@@ -2,6 +2,7 @@
 // Each step is one multiply and one separate add; build flags forbid
 // contraction into FMA, so the section 10 parity traces stay bit-exact.
 #include "native.hpp"
+#include <cmath>
 
 namespace {
 using namespace sim;
@@ -53,6 +54,38 @@ template<class T> void copy(Rows<Write<T>, Read<T>> rows, float, Params) {
     for (size_t i = 0; i < rows.size(); ++i) dst[i] = src[i];
 }
 
+inline void load(float *out, Vec2 v) { out[0] = v.x; out[1] = v.y; out[2] = 0.0f; }
+inline void load(float *out, Vec3 v) { out[0] = v.x; out[1] = v.y; out[2] = v.z; }
+inline void push(Vec2 &v, const float *d, float k) { v.x = v.x + d[0] * k; v.y = v.y + d[1] * k; }
+inline void push(Vec3 &v, const float *d, float k) { v.x = v.x + d[0] * k; v.y = v.y + d[1] * k; v.z = v.z + d[2] * k; }
+
+// Terms: velocity (written), position (read). Grids: one over the same entities'
+// positions. Params: [radius, strength]. Pushes each entity away from neighbours
+// closer than radius; each neighbour adds strength * (1 - d / radius) along the
+// separating direction, per second. Coincident neighbours add nothing.
+template<class T> void separate(Rows<Write<T>, Read<T>> rows, float dt, Params params, Grids grids) {
+    const float radius = params[0], k = params[1] * dt;
+    if (!(radius > 0)) return;
+    const float inv_radius = 1.0f / radius;
+    auto v = rows.template col<0>();
+    auto p = rows.template col<1>();
+    const Id *ids = rows.ids();
+    const Grid &grid = grids[0];
+    for (size_t i = 0; i < rows.size(); ++i) {
+        float self[3], sum[3] = {0, 0, 0};
+        load(self, p[i]);
+        grid.near(p[i], radius, [&](const Neighbor &n) {
+            if (n.id == ids[i] || !(n.d2 > 0)) return;
+            // (1 - d / radius) / d, with one division.
+            const float w = 1.0f / std::sqrt(n.d2) - inv_radius;
+            sum[0] = sum[0] + (self[0] - n.p.x) * w;
+            sum[1] = sum[1] + (self[1] - n.p.y) * w;
+            sum[2] = sum[2] + (self[2] - n.p.z) * w;
+        });
+        push(v[i], sum, k);
+    }
+}
+
 const Registrar builtins[] = {
     {"move_f32", move<float>},
     {"move_vec2", move<Vec2>},
@@ -66,5 +99,7 @@ const Registrar builtins[] = {
     {"copy_f32", copy<float>},
     {"copy_vec2", copy<Vec2>},
     {"copy_vec3", copy<Vec3>},
+    {"separate_vec2", separate<Vec2>, 2, 1},
+    {"separate_vec3", separate<Vec3>, 2, 1},
 };
 } // namespace

@@ -4,7 +4,9 @@ extends RefCounted
 enum { TAG, I32, I64, F32, VEC2_F32, VEC3_F32 }
 enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9, RETIRED_10, POPULATE, TRANSFORMS,
 	RETIRED_13, REMAINING, KERNEL_FIND, KERNEL_TERMS, KERNEL_TERM, KERNEL_PARAMS, KERNEL_RUN, KERNEL_COUNT, KERNEL_NAME,
-	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD, TRANSFORMS_EX }
+	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD, TRANSFORMS_EX, KERNEL_GRIDS, GRID_DEFINE,
+	GRID_BUILD, GRID_QUERY, GRID_TAKE }
+const NEARBY_OPTIONS := ["limit", "key", "other_key"]
 const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "alpha"]
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
 const WIDTH := [0, 4, 8, 4, 8, 12]
@@ -23,6 +25,7 @@ var _db := SimStorage.new()
 var _fields := {}
 var _kinds := {}
 var _systems := {}
+var _grids := {} # Grid label -> native grid index.
 var _order := []
 var _pending := []
 var _queued := 0 # Entity operations in _pending, counted against command_limit.
@@ -53,6 +56,7 @@ func close() -> void:
 		_fail("Closed while stepping")
 		return
 	_systems.clear()
+	_grids.clear()
 	_order.clear()
 	_events.clear()
 	_outbox.clear()
@@ -432,9 +436,11 @@ func native_systems() -> PackedStringArray:
 ## Binds a registered C++ kernel to columns, one per kernel term and in term order.
 ## Kinds and the parameter count must match the kernel's signature. Write terms are
 ## the system's writes for ordering purposes. See src/native.hpp.
+## Kernels that query spatial grids take one grid label per declared grid, in
+## order; the system then runs after those grids rebuild.
 func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		required: Array = [], excluded: Array = [], after: Array = [],
-		params := PackedFloat32Array()) -> Error:
+		params := PackedFloat32Array(), grids: Array = []) -> Error:
 	if not _db or _frozen:
 		return _fail("Invalid system definition")
 	var id: int = _db.op(Op.KERNEL_FIND, String(kernel))
@@ -444,12 +450,23 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 			2: return _fail("Native kernel %s declares too many parameters" % kernel)
 			3: return _fail("Native kernel %s did not fit in the registry" % kernel)
 			5: return _fail("Native kernel name %s is longer than 127 bytes" % kernel)
+			6: return _fail("Native kernel %s declares an invalid grid count" % kernel)
 		return _fail("Unknown native kernel: " + String(kernel))
 	var terms: int = _db.op(Op.KERNEL_TERMS, id)
 	if columns.size() != terms:
 		return _fail("%s expects %d columns, got %d" % [kernel, terms, columns.size()])
 	if params.size() != _db.op(Op.KERNEL_PARAMS, id):
 		return _fail("%s expects %d parameters, got %d" % [kernel, _db.op(Op.KERNEL_PARAMS, id), params.size()])
+	if grids.size() != _db.op(Op.KERNEL_GRIDS, id):
+		return _fail("%s expects %d grids, got %d" % [kernel, _db.op(Op.KERNEL_GRIDS, id), grids.size()])
+	var grid_code := grids.size() << 32
+	var order := after.duplicate()
+	for j in grids.size():
+		if not _grids.has(grids[j]):
+			return _fail("Unknown grid: %s" % grids[j])
+		grid_code |= _grids[grids[j]] << (8 * j)
+		if grids[j] not in order:
+			order.append(grids[j])
 	var reads := []
 	var writes := []
 	var code := terms << 48
@@ -463,10 +480,72 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		else:
 			reads.append(key)
 		code |= _fields[key] << (6 * j)
-	var status := _register(label, reads, writes, Callable(), required, excluded, after, true)
+	var status := _register(label, reads, writes, Callable(), required, excluded, order, true)
 	if status == OK:
-		_systems[label].merge({"kernel": id, "fields": code, "params": params.duplicate()})
+		_systems[label].merge({"kernel": id, "fields": code, "grids": grid_code, "params": params.duplicate()})
 	return status
+
+## Spatial grid over a VEC2_F32 or VEC3_F32 column, rebuilt natively as a system
+## of its own each step. Rows need pos (and key, when given) plus required and
+## none of excluded. cell is the cell edge length; about the usual query radius
+## works well. key names an optional I32 column, such as a team, that queries can
+## filter on. The grid is a snapshot: positions are those of its last rebuild.
+func add_grid(label: StringName, pos: StringName, cell: float, required: Array = [],
+		excluded: Array = [], after: Array = [], key: StringName = &"") -> Error:
+	if not _db or _frozen or _systems.has(label) or _grids.size() >= 16:
+		return _fail("Invalid grid definition")
+	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32]:
+		return _fail("Grid position must be a VEC2_F32 or VEC3_F32 column")
+	if not key.is_empty() and _kinds.get(key, -1) != I32:
+		return _fail("Grid key must be an I32 column")
+	if not is_finite(cell) or cell <= 0:
+		return _fail("Grid cell size must be positive")
+	var keys := [pos] if key.is_empty() else [pos, key]
+	if _unknown(required + excluded):
+		return _fail("Invalid grid definition")
+	var index: int = _db.op(Op.GRID_DEFINE, _fields[pos], _fields[key] if not key.is_empty() else -1,
+		_mask(required + keys), _mask(excluded), cell)
+	if index < 0:
+		return _fail("Invalid grid definition")
+	var status := _register(label, keys, [], Callable(), required, excluded, after, true)
+	if status == OK:
+		_grids[label] = index
+		_systems[label]["grid"] = index
+	return status
+
+## Rebuilds a grid now, for queries outside a step, such as right after spawning.
+func update_grid(label: StringName) -> Error:
+	if not _db or not _grids.has(label):
+		return _fail("Unknown grid: %s" % label)
+	return OK if _db.op(Op.GRID_BUILD, _grids[label]) >= 0 else _fail("Grid rebuild failed")
+
+## Entities within radius of point (Vector2 for a 2D grid, Vector3 for 3D) in the
+## grid's last rebuild, nearest first, ties by id. Destroyed entities are left
+## out. Options: limit (keep the nearest n), key (only that key value) or
+## other_key (only other key values), for grids with a key column.
+func nearby(label: StringName, point: Variant, radius: float, options: Dictionary = {}) -> PackedInt64Array:
+	if not _db or not _grids.has(label):
+		_fail("Unknown grid: %s" % label)
+		return PackedInt64Array()
+	for name in options:
+		if name not in NEARBY_OPTIONS or not options[name] is int:
+			_fail("Invalid nearby option: %s" % name)
+			return PackedInt64Array()
+	if options.has("key") and options.has("other_key"):
+		_fail("Use key or other_key, not both")
+		return PackedInt64Array()
+	var flat: bool = _kinds[_systems[label].cols[0]] == VEC2_F32
+	if not (point is Vector2 if flat else point is Vector3):
+		_fail("Grid %s needs a %s point" % [label, "Vector2" if flat else "Vector3"])
+		return PackedInt64Array()
+	var at := Vector3(point.x, point.y, 0) if flat else point as Vector3
+	var mode := 1 if options.has("key") else (2 if options.has("other_key") else 0)
+	var n: int = _db.op(Op.GRID_QUERY, _grids[label], mode, options.get("key", options.get("other_key", 0)),
+		options.get("limit", 0), at, radius)
+	if n < 0:
+		_fail("Grid %s query failed: not built yet, or an invalid limit, key or radius" % label)
+		return PackedInt64Array()
+	return _db.op(Op.GRID_TAKE, _array(I64, n))
 
 ## Linear movement, p += v * dt, for matching F32, VEC2_F32 or VEC3_F32 columns.
 func add_movement(label: StringName, pos: StringName, velocity: StringName,
@@ -591,8 +670,11 @@ func step(dt: float) -> Error:
 	callbacks = 0
 	staged_bytes = 0
 	for sys in _order:
-		if sys.native:
-			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, dt, sys.params):
+		if sys.has("grid"):
+			if _db.op(Op.GRID_BUILD, sys.grid) < 0:
+				_fail("Grid rebuild failed")
+		elif sys.native:
+			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, dt, sys.params):
 				_fail("Native kernel rejected its binding")
 		else:
 			_script(sys, dt)

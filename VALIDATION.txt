@@ -45,17 +45,21 @@ Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
 PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=true
 Passing isolation modes [False, True]
 
-Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage, oriented and interpolated transforms
-Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms
+Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage, transforms, spatial grids
+Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids
 PASS  93,750  /  9fc5bab7
-RESULT 89 checks, 0 failures
-PASS  93,750  /  9fc5bab7    1376150e92/windows    coi=n/a
+RESULT 107 checks, 0 failures
+PASS  93,750  /  9fc5bab7    55e6c35d36/windows    coi=n/a
 DEMO OK
-native 10k Vector2, step only: p50 7 us  p95 14 us  callbacks 0
-script 10k Vector2, step only: p50 590 us  p95 714 us  callbacks 20
-churn 1024 of 10k, per-entity: p50 13327 us  p95 14840 us
-churn 1024 of 10k, bulk: p50 146 us  p95 175 us
-Demo captures at 1280x720 checked by eye: 2D and 3D markers point along their velocity.
+native 10k Vector2, step only: p50 8 us  p95 9 us  callbacks 0
+script 10k Vector2, step only: p50 584 us  p95 593 us  callbacks 20
+churn 1024 of 10k, per-entity: p50 12773 us  p95 12831 us
+churn 1024 of 10k, bulk: p50 149 us  p95 153 us
+grid 10k, rebuild: p50 153 us  p95 157 us  neighbours 8.3
+grid 10k, rebuild + separate: p50 1681 us  p95 1696 us  neighbours 8.3
+grid 50k, rebuild: p50 793 us  p95 802 us  neighbours 8.0
+grid 50k, rebuild + separate: p50 10247 us  p95 10295 us  neighbours 8.2
+Grid queries are checked against a full scan for 800 random 2D and 3D queries in tests/core.cpp.
 
 Physical iPhone | GitHub Pages, ordinary HTTPS (no COOP/COEP) | 2026-12-20
 Build 68b7ce469a/web_dlink_nothreads_release (flecs), commit 4699460

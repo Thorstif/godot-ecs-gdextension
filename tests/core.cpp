@@ -5,6 +5,7 @@
 #include <random>
 #include <unordered_map>
 #include <chrono>
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -260,7 +261,154 @@ static void presentation(){
     w.put(f,d3,none);
     assert(w.transforms(p3,0,0,out,12,-1,d3) && same(out,{1,0,0,1, 0,1,0,2, 0,0,1,3}));
 }
+// Every grid query must return exactly the entities a full scan finds, once each.
+static void grids(){
+    std::mt19937 rng(7);
+    for(int dim : {2,3}) {
+        World w;
+        const int kind=dim==2 ? V2 : V3;
+        int p=w.define(kind), team=w.define(I32), skip=w.define(TAG), other=w.define(F32);
+        std::vector<Id> ids;
+        std::uniform_real_distribution<float> spread(-60.0f,60.0f), coin(0.0f,1.0f);
+        for(int i=0;i<3000;++i) {
+            Mask m=bit(p)|bit(team);
+            if(i%7==0) m|=bit(skip);
+            if(i%5==0) m|=bit(other);
+            Id id=w.spawn(m);
+            float v[3]={spread(rng),spread(rng),spread(rng)};
+            if(i%11==0) v[0]=std::floor(v[0]); // Exact cell boundaries.
+            int32_t k=i%3;
+            w.put(id,p,v); w.put(id,team,&k);
+            ids.push_back(id);
+        }
+        // A few clustered and coincident points, and one non-finite position left out.
+        for(int i=0;i<40;++i) {
+            Id id=w.spawn(bit(p)|bit(team));
+            float v[3]={1.5f,1.5f,1.5f};
+            int32_t k=7;
+            w.put(id,p,v); w.put(id,team,&k);
+        }
+        Id bad=w.spawn(bit(p)|bit(team));
+        const float nan[3]={std::nanf(""),0,0};
+        w.put(bad,p,nan);
+        Grid g;
+        assert(!g.configure(w,team,-1,0,0,1.0f) && !g.configure(w,p,other,0,0,1.0f) && !g.configure(w,p,-1,0,0,0.0f) &&
+               !g.configure(w,p,-1,0,0,-1.0f) && !g.configure(w,p,-1,0,bit(p),1.0f) && !g.configure(w,p,-1,0,0,std::nanf("")));
+        assert(g.configure(w,p,team,0,bit(skip),4.0f) && !g.built());
+        size_t expected=w.count(bit(p)|bit(team),bit(skip))-1; // Minus the NaN entity.
+        assert(g.build(w)==int64_t(expected) && g.size()==expected && g.built());
+        auto brute=[&](const float *q,float r){
+            std::vector<std::pair<Id,int32_t>> out;
+            float r2=r*r;
+            w.visit(bit(p)|bit(team),bit(skip),bit(p)|bit(team),[&](const Block &b){
+                for(size_t row=0;row<b.count;++row) {
+                    float v[3]={0,0,0};
+                    std::memcpy(v,b.col[p]+row*dim*4,dim*4);
+                    if(!std::isfinite(v[0])) continue;
+                    float d2=0;
+                    for(int a=0;a<dim;++a) {float d=v[a]-q[a]; d2=d2+d*d;}
+                    int32_t k;
+                    std::memcpy(&k,b.col[team]+row*4,4);
+                    if(d2<=r2) out.push_back({static_cast<const Id*>(b.ids)[row],k});
+                }
+            });
+            std::sort(out.begin(),out.end());
+            return out;
+        };
+        const float radii[]={0.0f,0.5f,3.9f,4.0f,10.0f,37.0f,500.0f,1e30f};
+        for(int trial=0;trial<400;++trial) {
+            float q[3]={spread(rng)*1.2f,spread(rng)*1.2f,dim==3 ? spread(rng)*1.2f : 0.0f};
+            if(trial%9==0) for(float &c : q) c=std::floor(c);
+            if(trial%50==0) {q[0]=1.5f; q[1]=1.5f; q[2]=dim==3 ? 1.5f : 0.0f;}
+            float r=radii[trial%8];
+            std::vector<std::pair<Id,int32_t>> got;
+            g.near(q,r,[&](const Neighbor &n){
+                float d2=0;
+                const float np[3]={n.p.x,n.p.y,n.p.z};
+                for(int a=0;a<dim;++a) {float d=np[a]-q[a]; d2=d2+d*d;}
+                assert(bits(d2)==bits(n.d2) && (dim==3 || n.p.z==0.0f));
+                got.push_back({n.id,n.key});
+            });
+            std::sort(got.begin(),got.end());
+            assert(got==brute(q,r));
+        }
+        // Rejected queries report nothing.
+        int calls=0;
+        const float zero[3]={0,0,0}, inf[3]={INFINITY,0,0};
+        g.near(zero,-1.0f,[&](const Neighbor&){++calls;});
+        g.near(zero,std::nanf(""),[&](const Neighbor&){++calls;});
+        g.near(inf,5.0f,[&](const Neighbor&){++calls;});
+        assert(calls==0);
+        // Rebuilding the same world gives the same order; moved entities follow.
+        std::vector<Id> first, second;
+        g.near(zero,30.0f,[&](const Neighbor &n){first.push_back(n.id);});
+        g.build(w);
+        g.near(zero,30.0f,[&](const Neighbor &n){second.push_back(n.id);});
+        assert(first==second && !first.empty());
+        const float far[3]={1000,1000,1000};
+        w.put(ids[1],p,far);
+        g.build(w);
+        std::vector<Id> moved;
+        g.near(far,0.0f,[&](const Neighbor &n){moved.push_back(n.id);});
+        assert(moved==std::vector<Id>{ids[1]});
+    }
+    // An empty world builds an empty grid.
+    World w;
+    int p=w.define(V2);
+    Grid g;
+    assert(g.configure(w,p,-1,0,0,1.0f) && g.build(w)==0 && g.size()==0);
+    int calls=0;
+    g.near(Vec2{0,0},1e30f,[&](const Neighbor&){++calls;});
+    assert(calls==0);
+}
+
+// A grid kernel against the same push computed by a full scan.
+static void separation(){
+    World w;
+    int p=w.define(V2), v=w.define(V2);
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> spread(-20.0f,20.0f);
+    std::vector<Id> ids;
+    for(int i=0;i<1500;++i) {
+        Id id=w.spawn(bit(p)|bit(v));
+        Vec2 at{spread(rng),spread(rng)}, still{0,0};
+        if(i==3) at=Vec2{0,0};
+        if(i==4) at=Vec2{0,0}; // Coincident with 3: adds no push.
+        w.put(id,p,&at); w.put(id,v,&still);
+        ids.push_back(id);
+    }
+    Grid g;
+    assert(g.configure(w,p,-1,0,0,1.5f) && g.build(w)==1500);
+    std::vector<float> params={1.5f,2.0f};
+    const Grid *bound[]={&g};
+    int fields[]={v,p};
+    const int id=Registry::get().find("separate_vec2");
+    assert(id>=0 && Registry::get().at(id)->grid_count==1);
+    // Wrong grid counts and unbuilt grids are refused.
+    Grid unbuilt;
+    assert(unbuilt.configure(w,p,-1,0,0,1.5f));
+    const Grid *idle[]={&unbuilt};
+    assert(!run_native(w,id,fields,2,0,0,0.5f,Params{params.data(),2}));
+    assert(!run_native(w,id,fields,2,0,0,0.5f,Params{params.data(),2},Grids{idle,1}));
+    const Grid *two[]={&g,&g};
+    assert(!run_native(w,id,fields,2,0,0,0.5f,Params{params.data(),2},Grids{two,2}));
+    assert(run_native(w,id,fields,2,0,0,0.5f,Params{params.data(),2},Grids{bound,1}));
+    // strength * dt is 1, so each velocity equals its summed push.
+    std::vector<Vec2> pos(1500), vel(1500);
+    assert(w.transfer(bit(p)|bit(v),0,p,pos.data(),1500,false));
+    assert(w.transfer(bit(p)|bit(v),0,v,vel.data(),1500,false));
+    for(size_t i=0;i<1500;++i) {
+        double sx=0, sy=0;
+        for(size_t j=0;j<1500;++j) {
+            if(i==j) continue;
+            double dx=double(pos[i].x)-pos[j].x, dy=double(pos[i].y)-pos[j].y, d=std::sqrt(dx*dx+dy*dy);
+            if(d>0 && d<=1.5) {sx+=dx*(1-d/1.5)/d; sy+=dy*(1-d/1.5)/d;}
+        }
+        assert(std::fabs(vel[i].x-sx)<1e-3 && std::fabs(vel[i].y-sy)<1e-3);
+    }
+}
+
 int main(){
-    parity(true); parity(false); churn(); natives(); bulk(); presentation();
-    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms");
+    parity(true); parity(false); churn(); natives(); bulk(); presentation(); grids(); separation();
+    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids");
 }

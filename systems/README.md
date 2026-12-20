@@ -40,3 +40,33 @@ Rules:
 - Kernel names are global to the library and at most 127 UTF-8 bytes. If two kernels share a name (including one rejected for another reason), every definition with that name is disabled, since which one registers first depends on link order. The extension prints an error naming the kernel when it loads, and add_native_system reports it. `EcsWorld.native_systems()` lists the kernels that are available.
 - Keep the arithmetic simple and explicit if results must match across platforms. Builds use `-ffp-contract=off` or `/fp:strict`. Avoid `std::fma`, `-ffast-math` and transcendental functions in kernels that feed parity checks.
 - In a template kernel, write `rows.template col<0>()`. See `src/builtin_systems.cpp`.
+
+## Kernels that query spatial grids
+
+Add a fourth `sim::Grids` argument and pass the number of grids the kernel uses (1 to 4) after the parameter count. The script binds grid labels in the same order:
+
+```cpp
+// Terms: count (written), position (read). Params: [radius]. Grids: one.
+const Registrar count_near{"count_near_vec2",
+    [](Rows<Write<int32_t>, Read<Vec2>> rows, float, Params p, Grids g) {
+        auto n = rows.col<0>();
+        auto pos = rows.col<1>();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            n[i] = 0;
+            g[0].near(pos[i], p[0], [&](const Neighbor &hit) {
+                if (hit.id != rows.ids()[i]) ++n[i];
+            });
+        }
+    }, 1, 1};
+```
+
+```gdscript
+world.add_grid(&"grid", &"position", 10.0)
+world.add_native_system(&"crowding", &"count_near_vec2", [&"crowd", &"position"],
+    [], [], [], PackedFloat32Array([10.0]), [&"grid"])
+```
+
+- `near(point, radius, fn)` takes a `Vec2` or `Vec3` and calls `fn(const sim::Neighbor &)` for every grid entry within the radius, the boundary included. A `Neighbor` holds the entity token `id`, its position `p` (a `Vec3`; z is 0 in a 2D grid), the grid's `key` column (0 without one) and the squared distance `d2`. The entity itself is among the hits when it is in the grid.
+- The order of hits is fixed for a given world history, so sums over neighbours are deterministic. It is not sorted by distance.
+- Hits come from the grid's last rebuild. A bound grid rebuilds before the kernel runs in every step.
+- `run_native` refuses a binding with the wrong number of grids or a grid that has never been built.

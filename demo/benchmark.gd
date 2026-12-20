@@ -58,6 +58,42 @@ func benchmark_churn() -> bool:
 		churn_world.close()
 	return true
 
+# Uniform 2D swarm at a density of about 8 neighbours per query radius.
+func benchmark_grid() -> bool:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 5
+	for n in [10000, 50000]:
+		var side := sqrt(n * PI * 4.0 / 8.0) # Radius 2: pi * r^2 * density = 8.
+		for push in [false, true]:
+			var w = World.new()
+			w.define_value("p",World.VEC2_F32)
+			w.define_value("v",World.VEC2_F32)
+			w.add_grid("grid","p",2.0)
+			if push:
+				w.add_native_system("push","separate_vec2",["v","p"],[],[],[],PackedFloat32Array([2.0,0.1]),["grid"])
+			w.freeze()
+			w.populate(["p","v"],n)
+			var p := PackedVector2Array()
+			p.resize(n)
+			for i in n:
+				p[i] = Vector2(rng.randf()*side, rng.randf()*side)
+			w.set_column("p",p)
+			var samples := PackedFloat64Array()
+			for i in 120:
+				var t := Time.get_ticks_usec()
+				if w.step(1.0/64) != OK:
+					printerr(w.last_error())
+					return false
+				if i >= 20:
+					samples.append(Time.get_ticks_usec()-t)
+			samples.sort()
+			var hits := 0
+			for i in 100:
+				hits += w.nearby("grid", p[i], 2.0).size() - 1
+			print("grid %dk, %s: p50 %.0f us  p95 %.0f us  neighbours %.1f" % [n/1000, "rebuild + separate" if push else "rebuild", samples[49], samples[94], hits/100.0])
+			w.close()
+	return true
+
 func _init():
 	for scripted in [false,true]:
 		var w = World.new()
@@ -91,6 +127,9 @@ func _init():
 		print("%s 10k Vector2, step only: p50 %.0f us  p95 %.0f us  callbacks %d" % ["script" if scripted else "native",samples[99],samples[189],w.callbacks])
 		w.close()
 	if not benchmark_churn():
+		quit(1)
+		return
+	if not benchmark_grid():
 		quit(1)
 		return
 	quit()
