@@ -47,6 +47,25 @@ static const Registrar crowd{"test_crowd",
         }
     }, 0, 1};
 
+// Every command kind: rows with hp below zero die, hp of exactly one spawn a
+// copy at their position, emit an event, tag themselves and gain 10 hp.
+static const Registrar commanding{"test_commands",
+    [](Rows<Read<float>, Read<Vec2>> rows, float, Params,
+       Commands<Spawn<Vec2>, Event<Vec2, int64_t>, Tag, Field<float>> cmd) {
+        auto hp = rows.col<0>();
+        auto p = rows.col<1>();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const Id id = rows.ids()[i];
+            if (hp[i] < 0) { cmd.destroy(id); cmd.destroy(id); cmd.add<3>(id, 1.0f); }
+            if (hp[i] == 1) {
+                cmd.spawn<0>(p[i]);
+                cmd.emit<1>(p[i], id);
+                cmd.tag<2>(id);
+                cmd.add<3>(id, 10.0f);
+            }
+        }
+    }};
+
 static bool run(World &w, const char *kernel, std::initializer_list<int> fields, float dt,
                 Mask required = 0, Mask exclude = 0, std::vector<float> params = {}) {
     std::vector<int> f(fields);
@@ -539,7 +558,190 @@ static void culling(){
     assert(out3[11]==-1.0f && out3[23]==0.0f);
 }
 
+// Reads one value of field f from a live entity.
+template<class T> static T value(const World &w, Id id, int f){
+    T v{};
+    bool ok=w.get(id,f,&v);
+    assert(ok);
+    (void)ok;
+    return v;
+}
+static bool live(const World &w, Id id){ return w.mask(id)>=0; }
+static std::vector<Id> ids_of(World &w, Mask m){
+    std::vector<Id> out;
+    w.visit(m,0,0,[&](const Block &b){
+        for(size_t r=0;r<b.count;++r) out.push_back(static_cast<const Id*>(b.ids)[r]);
+    });
+    return out;
+}
+
+static void commands(){
+    World w;
+    int hp=w.define(F32), pos=w.define(V2), marked=w.define(TAG), kind=w.define(I32);
+    CommandState cs;
+    Prefab copy;
+    copy.mask=bit(hp)|bit(pos)|bit(kind);
+    std::array<Bytes,16> seven{};
+    const int32_t k7=7;
+    std::memcpy(seven.data(),&k7,4);
+    copy.values.emplace_back(kind,seven);
+    cs.prefabs.push_back(copy);
+    Channel ch;
+    ch.fields=2; ch.kinds[0]=V2; ch.kinds[1]=I64;
+    cs.channels.push_back(std::move(ch));
+    Slot spawn_slot; spawn_slot.kind=SPAWN_SLOT; spawn_slot.target=0; spawn_slot.count=1; spawn_slot.fields[0]=pos;
+    Slot event_slot; event_slot.kind=EVENT_SLOT; event_slot.target=0;
+    Slot tag_slot; tag_slot.kind=TAG_SLOT; tag_slot.target=marked;
+    Slot field_slot; field_slot.kind=FIELD_SLOT; field_slot.target=hp;
+    Slot wrong_field=field_slot; wrong_field.target=kind;
+    for(const Slot &s : {spawn_slot,event_slot,tag_slot,field_slot,spawn_slot,event_slot,tag_slot,wrong_field})
+        cs.slots.push_back(s);
+    const float hps[]={1,-1,5,1};
+    std::vector<Id> ids;
+    for(int i=0;i<4;++i){
+        Id id=w.spawn(bit(hp)|bit(pos));
+        const Vec2 at{float(i),float(2*i)};
+        w.put(id,hp,&hps[i]); w.put(id,pos,&at);
+        ids.push_back(id);
+    }
+    const int k=Registry::get().find("test_commands");
+    assert(k>=0 && Registry::get().at(k)->command_count==4 && Registry::get().at(k)->takes_commands);
+    int f[]={hp,pos};
+    // Binding: needs state, four slots, and slots of the right kinds.
+    assert(!run_native(w,k,f,2,0,0,0,Params{}));
+    assert(!run_native(w,k,f,2,0,0,0,Params{},Grids{},nullptr,0,&cs,0,3));
+    assert(!run_native(w,k,f,2,0,0,0,Params{},Grids{},nullptr,0,&cs,1,4));
+    assert(!run_native(w,k,f,2,0,0,0,Params{},Grids{},nullptr,0,&cs,4,4)); // Field slot on an I32.
+    assert(!run_native(w,k,f,2,0,0,0,Params{},Grids{},nullptr,0,&cs,6,4)); // Past the end.
+    assert(run_native(w,k,f,2,0,0,0,Params{},Grids{},nullptr,0,&cs,0,4));
+    // Nothing changes before apply.
+    assert(live(w,ids[1]) && w.count(0,0)==4 && cs.spawns()==2 && cs.records()==2+2+2+2+3);
+    cs.apply(w);
+    assert(!live(w,ids[1]) && w.count(0,0)==5);
+    assert(value<float>(w,ids[0],hp)==11.0f && value<float>(w,ids[3],hp)==11.0f && value<float>(w,ids[2],hp)==5.0f);
+    assert((w.mask(ids[0]) & bit(marked)) && (w.mask(ids[3]) & bit(marked)) && !(w.mask(ids[2]) & bit(marked)));
+    auto born=ids_of(w,bit(kind));
+    assert(born.size()==2);
+    assert(value<int32_t>(w,born[0],kind)==7 && value<float>(w,born[0],hp)==0.0f);
+    const Vec2 p0=value<Vec2>(w,born[0],pos), p1=value<Vec2>(w,born[1],pos);
+    assert(p0.x==0 && p0.y==0 && p1.x==3 && p1.y==6); // Spawned in record order.
+    // Events: readable after apply, in emission order, until the next apply.
+    const Channel &c=cs.channels[0];
+    assert(c.ready_rows==2 && c.pending_rows==0);
+    Vec2 e[2]; int64_t who[2];
+    std::memcpy(e,c.ready[0].data(),16);
+    std::memcpy(who,c.ready[1].data(),16);
+    assert(e[1].x==3 && who[0]==ids[0] && who[1]==ids[3]);
+    cs.apply(w);
+    assert(cs.channels[0].ready_rows==0);
+
+    // Order: commands replay as recorded; set then add differs from add then set.
+    Commands<Field<float>> direct(&cs,3);
+    direct.set<0>(ids[2],5.0f); direct.add<0>(ids[2],10.0f);
+    direct.add<0>(ids[0],10.0f); direct.set<0>(ids[0],5.0f);
+    direct.add<0>(ids[1],1.0f); // Dead: skipped.
+    cs.apply(w);
+    assert(value<float>(w,ids[2],hp)==15.0f && value<float>(w,ids[0],hp)==5.0f);
+    // Untag, and integer addition wraps.
+    Commands<Tag> tags(&cs,2);
+    tags.untag<0>(ids[0]); tags.untag<0>(ids[2]);
+    cs.slots.push_back(Slot{FIELD_SLOT,kind,0,{}});
+    Commands<Field<int32_t>> ints(&cs,int(cs.slots.size())-1);
+    ints.add<0>(born[0],int32_t(2147483647));
+    cs.apply(w);
+    assert(!(w.mask(ids[0]) & bit(marked)) && value<int32_t>(w,born[0],kind)==int32_t(0x80000006u));
+
+    // The per-step limit drops records past it and flags the step; discard forgets it all.
+    cs.limit=3;
+    Commands<Event<Vec2,int64_t>> ev(&cs,1);
+    for(int i=0;i<5;++i) ev.emit<0>(Vec2{1,1},int64_t(i));
+    assert(cs.overflowed() && cs.records()==3 && cs.channels[0].pending_rows==3);
+    cs.discard();
+    assert(!cs.overflowed() && cs.records()==0 && cs.channels[0].pending_rows==0);
+    cs.limit=1000000;
+
+    // Battle kernels: fire, expire, hit, die.
+    World b;
+    int cd=b.define(F32), bp=b.define(V2), bv=b.define(V2), life=b.define(F32), dmg=b.define(F32),
+        team=b.define(I32), health=b.define(F32), shot=b.define(TAG);
+    CommandState bs;
+    Prefab bullet;
+    bullet.mask=bit(bp)|bit(bv)|bit(life)|bit(dmg)|bit(team)|bit(shot);
+    std::array<Bytes,16> v{};
+    const float two=2.0f, ten=10.0f;
+    std::memcpy(v.data(),&two,4); bullet.values.emplace_back(life,v);
+    std::memcpy(v.data(),&ten,4); bullet.values.emplace_back(dmg,v);
+    bs.prefabs.push_back(bullet);
+    Slot fire_slot; fire_slot.kind=SPAWN_SLOT; fire_slot.target=0; fire_slot.count=2; fire_slot.fields[0]=bp; fire_slot.fields[1]=bv;
+    Slot hp_slot; hp_slot.kind=FIELD_SLOT; hp_slot.target=health;
+    Channel hits; hits.fields=1; hits.kinds[0]=V2;
+    Channel deaths=hits;
+    bs.channels.push_back(hits); bs.channels.push_back(deaths);
+    Slot hit_event; hit_event.kind=EVENT_SLOT; hit_event.target=0;
+    Slot death_event; death_event.kind=EVENT_SLOT; death_event.target=1;
+    for(const Slot &s : {fire_slot,hp_slot,hit_event,death_event}) bs.slots.push_back(s);
+    // Ship A at the origin moving +x at speed 2, fires; ship B at rest does not.
+    // Ship C, team 1, stands 0.5 ahead of the muzzle with 15 health.
+    const Mask ship=bit(cd)|bit(bp)|bit(bv)|bit(team)|bit(health);
+    Id a=b.spawn(ship), still=b.spawn(ship), enemy=b.spawn(ship);
+    const Vec2 a_v{2,0}, zero{0,0}, enemy_p{0.5f,0};
+    const int32_t blue=0, red=1;
+    const float full=15.0f;
+    b.put(a,bv,&a_v); b.put(enemy,bp,&enemy_p); b.put(enemy,team,&red); b.put(enemy,health,&full);
+    b.put(a,team,&blue); b.put(still,team,&blue); b.put(still,bv,&zero); b.put(a,health,&full); b.put(still,health,&full);
+    const int fire_k=Registry::get().find("fire_vec2");
+    int ff[]={cd,bp,bv};
+    float fire_p[]={0.5f,8.0f};
+    assert(run_native(b,fire_k,ff,3,0,bit(shot),0.1f,Params{fire_p,2},Grids{},nullptr,0,&bs,0,1));
+    assert(bs.spawns()==1);
+    bs.apply(b);
+    auto shots=ids_of(b,bit(shot));
+    assert(shots.size()==1);
+    const Vec2 sv=value<Vec2>(b,shots[0],bv);
+    assert(sv.x==8.0f && sv.y==0.0f && value<float>(b,shots[0],life)==2.0f && value<int32_t>(b,shots[0],team)==0);
+    assert(value<float>(b,a,cd)==(0.0f-0.1f)+0.5f && value<float>(b,still,cd)==0.0f);
+    // Hit: the shot is within 1.0 of the enemy and of its own ships; only the enemy counts.
+    Grid targets;
+    assert(targets.configure(b,bp,team,bit(health),0,1.0f) && targets.build(b)==3);
+    const Grid *tg[]={&targets};
+    const int hit_k=Registry::get().find("hit_vec2");
+    int hf[]={bp,dmg,team};
+    float radius[]={1.0f};
+    assert(!run_native(b,hit_k,hf,3,0,0,0,Params{radius,1},Grids{tg,1},nullptr,0,&bs,1,1));
+    assert(run_native(b,hit_k,hf,3,0,0,0,Params{radius,1},Grids{tg,1},nullptr,0,&bs,1,2));
+    bs.apply(b);
+    assert(!live(b,shots[0]) && value<float>(b,enemy,health)==5.0f && value<float>(b,a,health)==15.0f);
+    assert(bs.channels[0].ready_rows==1);
+    // Two more hits in one step stack before death is checked in the next.
+    for(int i=0;i<2;++i){
+        Id s=b.spawn(bullet.mask);
+        b.put(s,bp,&zero); b.put(s,dmg,&ten);
+    }
+    assert(targets.build(b)==3);
+    assert(run_native(b,hit_k,hf,3,0,0,0,Params{radius,1},Grids{tg,1},nullptr,0,&bs,1,2));
+    bs.apply(b);
+    assert(value<float>(b,enemy,health)==-15.0f && bs.channels[0].ready_rows==2 && ids_of(b,bit(shot)).empty());
+    const int die_k=Registry::get().find("die_vec2");
+    int df[]={health,bp};
+    assert(run_native(b,die_k,df,2,0,0,0,Params{},Grids{},nullptr,0,&bs,3,1));
+    bs.apply(b);
+    assert(!live(b,enemy) && live(b,a) && bs.channels[1].ready_rows==1 && bs.channels[0].ready_rows==0);
+    // Expire: counts down and destroys at zero.
+    Id s=b.spawn(bullet.mask);
+    float half=0.25f;
+    b.put(s,life,&half);
+    const int exp_k=Registry::get().find("expire");
+    int ef[]={life};
+    assert(run_native(b,exp_k,ef,1,0,0,0.2f,Params{},Grids{},nullptr,0,&bs,0,0));
+    bs.apply(b);
+    assert(live(b,s));
+    assert(run_native(b,exp_k,ef,1,0,0,0.2f,Params{},Grids{},nullptr,0,&bs,0,0));
+    bs.apply(b);
+    assert(!live(b,s));
+}
+
 int main(){
     parity(true); parity(false); churn(); natives(); bulk(); presentation(); grids(); separation(); resources(); culling();
-    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling");
+    commands();
+    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling, commands");
 }

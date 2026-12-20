@@ -36,10 +36,26 @@
 //         for (size_t i = 0; i < rows.size(); ++i) total.get<0>() += x[i];
 //     }
 //
+// A last Commands<...> argument records deferred commands and events, applied
+// at the end of the step (see commands.hpp). Its slots are typed:
+//
+//     [](sim::Rows<sim::Read<float>, sim::Read<sim::Vec2>> rows, float, sim::Params,
+//        sim::Commands<sim::Spawn<sim::Vec2>, sim::Event<sim::Vec2>> cmd) {
+//         auto hp = rows.col<0>();
+//         auto pos = rows.col<1>();
+//         for (size_t i = 0; i < rows.size(); ++i)
+//             if (hp[i] <= 0) {
+//                 cmd.spawn<0>(pos[i]);   // A prefab, with its first bound column set.
+//                 cmd.emit<1>(pos[i]);    // A row on an event channel.
+//                 cmd.destroy(rows.ids()[i]);
+//             }
+//     }
+//
 // Accepted signatures: (Rows, float, Params), then optionally Grids, then
-// optionally Res<...>, in that order.
+// optionally Res<...>, then optionally Commands<...>, in that order.
 #include "world.hpp"
 #include "grid.hpp"
+#include "commands.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -58,8 +74,7 @@ template<> struct kind_of<Vec3> { static constexpr int value = V3; };
 template<class T> struct Read { using type = T; static constexpr bool write = false; };
 template<class T> struct Write { using type = T; static constexpr bool write = true; };
 
-// Eight 6-bit field indices plus a 4-bit count fit one int64 bridge argument.
-constexpr int MAX_TERMS = 8;
+// Eight 6-bit field indices plus a 4-bit count fit one int64 bridge argument (MAX_TERMS).
 constexpr int MAX_KERNELS = 256;
 constexpr int MAX_PARAMS = 64;
 constexpr int MAX_PROBLEMS = MAX_KERNELS;
@@ -143,6 +158,146 @@ public:
     }
 };
 
+// Command slot types for Commands<...>. The script binds each slot in order.
+struct SlotDecl {
+    int kind = NO_SLOT;
+    int count = 0;
+    int kinds[MAX_TERMS]{};
+};
+template<class T, class A> inline void pack_one(Bytes *&out, const A &a) {
+    const T v = T(a);
+    std::memcpy(out, &v, sizeof(T));
+    out += sizeof(T);
+}
+template<class... Ts> struct value_slot {
+    static_assert(sizeof...(Ts) <= MAX_TERMS, "At most 8 values");
+    static_assert(((kind_of<Ts>::value > TAG) && ... && true), "Values are int32_t, int64_t, float, Vec2 or Vec3");
+    static constexpr int count = int(sizeof...(Ts));
+    template<class... A> static void pack(Bytes *&out, const A &...a) {
+        (pack_one<Ts>(out, a), ...);
+        (void)out;
+    }
+    static void describe_values(SlotDecl &d) {
+        int i = 0;
+        ((d.kinds[i++] = kind_of<Ts>::value), ...);
+        (void)i; (void)d;
+    }
+};
+// Spawns a prefab; the values fill the columns bound to this slot, in order.
+template<class... Ts> struct Spawn : value_slot<Ts...> {
+    static constexpr int slot = SPAWN_SLOT;
+    static void describe(SlotDecl &d) { d.kind = slot; d.count = int(sizeof...(Ts)); value_slot<Ts...>::describe_values(d); }
+};
+// Emits a row on an event channel with these field types, in order.
+template<class... Ts> struct Event : value_slot<Ts...> {
+    static_assert(sizeof...(Ts) >= 1, "An event has at least one field");
+    static constexpr int slot = EVENT_SLOT;
+    static void describe(SlotDecl &d) { d.kind = slot; d.count = int(sizeof...(Ts)); value_slot<Ts...>::describe_values(d); }
+};
+// Adds or removes a TAG column.
+struct Tag {
+    static constexpr int slot = TAG_SLOT;
+    static constexpr int count = 0;
+    static void describe(SlotDecl &d) { d.kind = slot; d.count = 0; }
+};
+// Sets or adds to a value column of any live entity that has it.
+template<class T> struct Field {
+    static_assert(kind_of<T>::value > TAG, "Field is int32_t, int64_t, float, Vec2 or Vec3");
+    using type = T;
+    static constexpr int slot = FIELD_SLOT;
+    static constexpr int count = 1;
+    static void describe(SlotDecl &d) { d.kind = slot; d.count = 1; d.kinds[0] = kind_of<T>::value; }
+};
+
+// Records deferred commands for the duration of a call. Slot I is the I-th
+// type in the list. Recorded commands apply at the end of the step, in order;
+// commands on entities that died or lack the field by then are skipped.
+template<class... Slots>
+class Commands {
+    static_assert(sizeof...(Slots) <= MAX_COMMAND_SLOTS, "At most 8 command slots");
+    CommandState *state_;
+    int base_;
+    template<size_t I> using slot_t = std::tuple_element_t<I, std::tuple<Slots...>>;
+    uint32_t global(size_t i) const { return uint32_t(base_ + int(i)); }
+public:
+    static constexpr int count = int(sizeof...(Slots));
+    Commands(CommandState *state, int base) : state_(state), base_(base) {}
+    static void describe(SlotDecl *out) {
+        int i = 0;
+        (Slots::describe(out[i++]), ...);
+        (void)i; (void)out;
+    }
+    // Destroys the entity at the end of the step, if it is still alive.
+    void destroy(Id id) const { state_->record(CMD_DESTROY, UINT32_MAX, id, nullptr, 0); }
+    template<size_t I, class... A> void spawn(const A &...values) const {
+        using S = slot_t<I>;
+        static_assert(S::slot == SPAWN_SLOT, "This slot is not a Spawn");
+        static_assert(sizeof...(A) == size_t(S::count), "One value per Spawn type");
+        Bytes buf[MAX_TERMS * 12];
+        Bytes *out = buf;
+        S::pack(out, values...);
+        state_->record(CMD_SPAWN, global(I), 0, buf, size_t(out - buf));
+    }
+    template<size_t I, class... A> void emit(const A &...values) const {
+        using S = slot_t<I>;
+        static_assert(S::slot == EVENT_SLOT, "This slot is not an Event");
+        static_assert(sizeof...(A) == size_t(S::count), "One value per Event type");
+        Bytes buf[MAX_TERMS * 12];
+        Bytes *out = buf;
+        S::pack(out, values...);
+        state_->emit(state_->slots[global(I)].target, buf);
+    }
+    template<size_t I> void tag(Id id) const {
+        static_assert(slot_t<I>::slot == TAG_SLOT, "This slot is not a Tag");
+        state_->record(CMD_TAG, global(I), id, nullptr, 0);
+    }
+    template<size_t I> void untag(Id id) const {
+        static_assert(slot_t<I>::slot == TAG_SLOT, "This slot is not a Tag");
+        state_->record(CMD_UNTAG, global(I), id, nullptr, 0);
+    }
+    template<size_t I, class V> void set(Id id, const V &value) const {
+        using S = slot_t<I>;
+        static_assert(S::slot == FIELD_SLOT, "This slot is not a Field");
+        const typename S::type v = typename S::type(value);
+        state_->record(CMD_SET, global(I), id, &v, sizeof v);
+    }
+    // Component-wise addition at apply time; I32 and I64 wrap.
+    template<size_t I, class V> void add(Id id, const V &delta) const {
+        using S = slot_t<I>;
+        static_assert(S::slot == FIELD_SLOT, "This slot is not a Field");
+        const typename S::type v = typename S::type(delta);
+        state_->record(CMD_ADD, global(I), id, &v, sizeof v);
+    }
+};
+
+// Whether a bound slot fits the kernel's declaration in this world.
+inline bool slot_matches(const World &w, const CommandState &state, const Slot &s, const SlotDecl &d) {
+    if (s.kind != d.kind) return false;
+    switch (s.kind) {
+        case SPAWN_SLOT: {
+            if (s.target < 0 || size_t(s.target) >= state.prefabs.size() || s.count != d.count) return false;
+            const Mask m = state.prefabs[size_t(s.target)].mask;
+            Mask seen = 0;
+            for (int t = 0; t < s.count; ++t) {
+                const int f = s.fields[t];
+                if (w.kind(f) != d.kinds[t] || !(m & bit(f)) || (seen & bit(f))) return false;
+                seen |= bit(f);
+            }
+            return true;
+        }
+        case EVENT_SLOT: {
+            if (s.target < 0 || size_t(s.target) >= state.channels.size()) return false;
+            const Channel &c = state.channels[size_t(s.target)];
+            if (c.fields != d.count) return false;
+            for (int t = 0; t < d.count; ++t) if (c.kinds[t] != d.kinds[t]) return false;
+            return true;
+        }
+        case TAG_SLOT: return w.kind(s.target) == TAG;
+        case FIELD_SLOT: return w.kind(s.target) == d.kinds[0];
+    }
+    return false;
+}
+
 using ErasedFn = void (*)();
 struct Kernel {
     const char *name = nullptr;
@@ -153,8 +308,12 @@ struct Kernel {
     bool takes_grids = false;
     Term resources[MAX_TERMS]{};
     int resource_count = 0;
+    SlotDecl commands[MAX_COMMAND_SLOTS]{};
+    int command_count = 0;
+    bool takes_commands = false;
     ErasedFn fn = nullptr;
-    void (*invoke)(ErasedFn, const Block &, const int *, float, Params, Grids, Bytes *const *) = nullptr;
+    void (*invoke)(ErasedFn, const Block &, const int *, float, Params, Grids, Bytes *const *,
+                   CommandState *, int) = nullptr;
     bool enabled = true;
 };
 
@@ -233,12 +392,21 @@ public:
 };
 
 template<class F> struct kernel_traits : kernel_traits<decltype(&F::operator())> {};
-// Optional trailing arguments after Params: Grids, then Res<...>.
-template<class... Extra> struct extras { static constexpr bool valid = false; };
-template<> struct extras<> { static constexpr bool valid = true, grids = false; using res = void; };
-template<> struct extras<Grids> { static constexpr bool valid = true, grids = true; using res = void; };
-template<class... Us> struct extras<Res<Us...>> { static constexpr bool valid = true, grids = false; using res = Res<Us...>; };
-template<class... Us> struct extras<Grids, Res<Us...>> { static constexpr bool valid = true, grids = true; using res = Res<Us...>; };
+// Optional trailing arguments after Params: Grids, then Res<...>, then Commands<...>.
+template<bool G, class R, class C> struct extras_of {
+    static constexpr bool valid = true, grids = G;
+    using res = R;
+    using commands = C;
+};
+template<class... Extra> struct extras { static constexpr bool valid = false, grids = false; using res = void; using commands = void; };
+template<> struct extras<> : extras_of<false, void, void> {};
+template<> struct extras<Grids> : extras_of<true, void, void> {};
+template<class... Us> struct extras<Res<Us...>> : extras_of<false, Res<Us...>, void> {};
+template<class... Us> struct extras<Grids, Res<Us...>> : extras_of<true, Res<Us...>, void> {};
+template<class... Cs> struct extras<Commands<Cs...>> : extras_of<false, void, Commands<Cs...>> {};
+template<class... Cs> struct extras<Grids, Commands<Cs...>> : extras_of<true, void, Commands<Cs...>> {};
+template<class... Us, class... Cs> struct extras<Res<Us...>, Commands<Cs...>> : extras_of<false, Res<Us...>, Commands<Cs...>> {};
+template<class... Us, class... Cs> struct extras<Grids, Res<Us...>, Commands<Cs...>> : extras_of<true, Res<Us...>, Commands<Cs...>> {};
 template<class... Ts, class... Extra> struct kernel_traits<void (*)(Rows<Ts...>, float, Params, Extra...)> : extras<Extra...> {
     using rows = Rows<Ts...>;
     using pointer = void (*)(Rows<Ts...>, float, Params, Extra...);
@@ -255,7 +423,8 @@ struct Registrar {
         using R = typename Traits::rows;
         using P = typename Traits::pointer;
         using ResT = typename Traits::res;
-        static_assert(Traits::valid, "Kernel arguments: Rows, float, Params, then optionally Grids, then optionally Res<...>");
+        using CmdT = typename Traits::commands;
+        static_assert(Traits::valid, "Kernel arguments: Rows, float, Params, then optionally Grids, Res<...> and Commands<...>, in that order");
         P pointer = fn; // Captureless lambdas and plain functions only.
         Kernel k;
         k.name = name;
@@ -268,16 +437,27 @@ struct Registrar {
             ResT::describe(k.resources);
             k.resource_count = ResT::count;
         }
+        if constexpr (!std::is_void_v<CmdT>) {
+            CmdT::describe(k.commands);
+            k.command_count = CmdT::count;
+            k.takes_commands = true;
+        }
         k.fn = reinterpret_cast<ErasedFn>(pointer);
-        k.invoke = [](ErasedFn f, const Block &b, const int *fields, float dt, Params p, Grids g, Bytes *const *res) {
+        k.invoke = [](ErasedFn f, const Block &b, const int *fields, float dt, Params p, Grids g, Bytes *const *res,
+                      CommandState *state, int base) {
             auto call = reinterpret_cast<P>(f);
-            if constexpr (std::is_void_v<ResT>) {
-                if constexpr (Traits::grids) call(R(b, fields), dt, p, g);
-                else call(R(b, fields), dt, p);
-            } else {
-                if constexpr (Traits::grids) call(R(b, fields), dt, p, g, ResT(res));
-                else call(R(b, fields), dt, p, ResT(res));
-            }
+            // Each optional argument is passed only when the kernel takes it.
+            auto with_commands = [&](auto &&...head) {
+                if constexpr (std::is_void_v<CmdT>) call(head...);
+                else call(head..., CmdT(state, base));
+            };
+            auto with_res = [&](auto &&...head) {
+                if constexpr (std::is_void_v<ResT>) with_commands(head...);
+                else with_commands(head..., ResT(res));
+            };
+            if constexpr (Traits::grids) with_res(R(b, fields), dt, p, g);
+            else with_res(R(b, fields), dt, p);
+            (void)g; (void)res; (void)state; (void)base;
         };
         id = Registry::get().add(k);
     }
@@ -315,9 +495,12 @@ inline int decode_grids(int64_t code, int *grids) {
 // Columns join the required set. Returns false without running on any mismatch.
 // Every bound grid must be configured over this world and built. resources
 // lists world resource indices, one per Res term, in order and distinct.
+// A kernel that takes Commands needs state and its slots bound at
+// state.slots[command_base ...], one per declared slot.
 inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask required,
                        Mask exclude, float dt, Params params, Grids grids = {},
-                       const int *resources = nullptr, int resource_count = 0) {
+                       const int *resources = nullptr, int resource_count = 0,
+                       CommandState *commands = nullptr, int command_base = 0, int command_count = 0) {
     const Kernel *k = Registry::get().at(id);
     if (!k || n != k->term_count || params.count != size_t(k->param_count) ||
         (params.count && !params.data) || grids.count != k->grid_count || (grids.count && !grids.items))
@@ -331,6 +514,11 @@ inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask 
         for (int i = 0; i < j; ++i) if (resources[i] == resources[j]) return false;
         values[j] = world.resource(resources[j]);
     }
+    if (command_count != k->command_count || (k->takes_commands && !commands) || command_base < 0) return false;
+    for (int j = 0; j < command_count; ++j) {
+        const size_t s = size_t(command_base) + size_t(j);
+        if (s >= commands->slots.size() || !slot_matches(world, *commands, commands->slots[s], k->commands[j])) return false;
+    }
     Mask columns = 0;
     for (int j = 0; j < n; ++j) {
         if (world.kind(fields[j]) != k->terms[j].kind || (columns & bit(fields[j]))) return false;
@@ -338,7 +526,7 @@ inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask 
     }
     if (!world.valid(required | exclude) || ((required | columns) & exclude)) return false;
     world.visit(required | columns, exclude, columns,
-                [&](const Block &b) { k->invoke(k->fn, b, fields, dt, params, grids, values); });
+                [&](const Block &b) { k->invoke(k->fn, b, fields, dt, params, grids, values, commands, command_base); });
     return true;
 }
 

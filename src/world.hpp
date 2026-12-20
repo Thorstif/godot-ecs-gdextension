@@ -17,6 +17,7 @@ enum Kind { TAG, I32, I64, F32, V2, V3, KINDS };
 constexpr size_t width[] = {0,4,8,4,8,12};
 constexpr int MAX_FIELDS = 60;
 constexpr int MAX_RESOURCES = 64;
+constexpr int MAX_TERMS = 8; // Columns, resources or values one kernel binding names.
 constexpr size_t MAX_ROWS = (1u << 24) - 1;
 constexpr Mask bit(int i) { return Mask(1) << i; }
 using Bytes = unsigned char;
@@ -151,6 +152,13 @@ public:
         if(m<0 || !size(i) || !(m & bit(i)) || !src) return false;
         auto &s=slots[index(id)];
         std::memcpy(tables.at(m).data[i].data()+s.row*size(i),src,size(i));
+        return true;
+    }
+    // Copies field i of a live entity into dst. False if dead or lacking it.
+    bool get(Id id,int i,void *dst) const {
+        auto m=mask(id);
+        if(m<0 || !size(i) || !(m & bit(i)) || !dst) return false;
+        std::memcpy(dst,tables.at(m).data[i].data()+slots[index(id)].row*size(i),size(i));
         return true;
     }
     // Bulk operations. Each validates everything before changing anything.

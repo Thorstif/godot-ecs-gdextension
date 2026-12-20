@@ -98,3 +98,44 @@ var health: float = world.get_resource(&"fleet_health")
 - The kernel runs once per matching table and the resource keeps its value between those calls and between steps. Reset it yourself when you want a per-step total.
 - Pass one resource key per `Res` term, in order. Kinds must match and keys must be distinct.
 - In a template kernel, write `res.template get<0>()`.
+
+## Kernels that spawn, destroy and emit events
+
+Add a last `sim::Commands<...>` argument, after `Grids` and `Res` if the kernel has them. Its slot types say what the kernel may do; the script binds each slot in order:
+
+| Slot | Kernel calls | Script binds |
+|---|---|---|
+| `Spawn<T...>` | `cmd.spawn<I>(values...)` | `[prefab, column...]`: one prefab column per value |
+| `Event<T...>` | `cmd.emit<I>(values...)` | an event channel whose fields have these kinds |
+| `Tag` | `cmd.tag<I>(id)`, `cmd.untag<I>(id)` | a TAG column |
+| `Field<T>` | `cmd.set<I>(id, v)`, `cmd.add<I>(id, delta)` | a value column of kind T |
+
+`cmd.destroy(id)` needs no slot.
+
+```cpp
+// Terms: health, position (read). Spawns wreckage and reports kills.
+const Registrar wreck{"wreck",
+    [](Rows<Read<float>, Read<Vec2>> rows, float, Params,
+       Commands<Spawn<Vec2>, Event<Vec2, int64_t>> cmd) {
+        auto hp = rows.col<0>();
+        auto pos = rows.col<1>();
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (hp[i] <= 0) {
+                cmd.spawn<0>(pos[i]);
+                cmd.emit<1>(pos[i], rows.ids()[i]);
+                cmd.destroy(rows.ids()[i]);
+            }
+    }};
+```
+
+```gdscript
+world.define_prefab(&"wreck", {&"position": null, &"life": 5.0, &"debris": null})
+world.define_event(&"kills", {&"at": EcsWorld.VEC2_F32, &"who": EcsWorld.I64})
+world.add_native_system(&"wreck", &"wreck", [&"health", &"position"], [&"ship"], [], [],
+    PackedFloat32Array(), [], [], [[&"wreck", &"position"], &"kills"])
+```
+
+- Nothing changes until the end of the step. Commands then replay in the order they were recorded: kernels in system order, tables in a fixed order, rows in table order. The result is deterministic.
+- A command on an entity that is no longer alive, or that lacks the field, is skipped. `add` on I32 and I64 wraps.
+- Event rows from one step are readable through `EcsWorld.events()` until the next step completes.
+- In a template kernel, write `cmd.template spawn<0>(...)`.

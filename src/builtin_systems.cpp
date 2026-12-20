@@ -118,6 +118,93 @@ template<class T> void bounce(Rows<Write<T>, Write<T>> rows, float, Params, Res<
     for (size_t i = 0; i < rows.size(); ++i) bounce_all(p[i], v[i], lo, hi);
 }
 
+// Terms: lifetime in seconds (written). Counts down and destroys the entity
+// at the end of the step in which it reaches zero.
+void expire(Rows<Write<float>> rows, float dt, Params, Commands<> cmd) {
+    auto life = rows.col<0>();
+    const Id *ids = rows.ids();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        life[i] = life[i] - dt;
+        if (life[i] <= 0) cmd.destroy(ids[i]);
+    }
+}
+
+inline float length2(Vec2 v) { return v.x * v.x + v.y * v.y; }
+inline float length2(Vec3 v) { return v.x * v.x + v.y * v.y + v.z * v.z; }
+inline Vec2 scaled(Vec2 v, float k) { return {v.x * k, v.y * k}; }
+inline Vec3 scaled(Vec3 v, float k) { return {v.x * k, v.y * k, v.z * k}; }
+
+// Terms: cooldown in seconds (written), position, velocity (read).
+// Params: [interval, speed]. Commands: Spawn(position, velocity) of a
+// projectile prefab. Fires along the entity's velocity every interval
+// seconds; an entity at rest holds its fire and stays ready.
+template<class T> void fire(Rows<Write<float>, Read<T>, Read<T>> rows, float dt, Params params,
+                            Commands<Spawn<T, T>> cmd) {
+    const float interval = params[0], speed = params[1];
+    if (!(interval > 0)) return;
+    auto cooldown = rows.template col<0>();
+    auto p = rows.template col<1>();
+    auto v = rows.template col<2>();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        float c = cooldown[i] - dt;
+        if (c <= 0) {
+            const float l2 = length2(v[i]);
+            if (l2 > 0) {
+                cmd.template spawn<0>(p[i], scaled(v[i], speed / std::sqrt(l2)));
+                c = c + interval;
+                if (c < 0) c = 0; // At most one shot per step.
+            } else {
+                c = 0;
+            }
+        }
+        cooldown[i] = c;
+    }
+}
+
+// Terms: position, damage, team (read). Grids: one over the targets, keyed by
+// team. Params: [radius]. Commands: Field(health), Event(position).
+// Each projectile hits the nearest target of another team within radius: it
+// subtracts damage from the target's health, emits a hit at the projectile's
+// position and is destroyed. Ties go to the lower id.
+template<class T> void hit(Rows<Read<T>, Read<float>, Read<int32_t>> rows, float, Params params, Grids grids,
+                           Commands<Field<float>, Event<T>> cmd) {
+    const float radius = params[0];
+    if (!(radius > 0)) return;
+    auto p = rows.template col<0>();
+    auto damage = rows.template col<1>();
+    auto team = rows.template col<2>();
+    const Id *ids = rows.ids();
+    const Grid &targets = grids[0];
+    for (size_t i = 0; i < rows.size(); ++i) {
+        Id best = 0;
+        float best_d2 = 0;
+        targets.near(p[i], radius, [&](const Neighbor &n) {
+            if (n.key == team[i] || n.id == ids[i]) return;
+            if (!best || n.d2 < best_d2 || (n.d2 == best_d2 && n.id < best)) {
+                best = n.id;
+                best_d2 = n.d2;
+            }
+        });
+        if (!best) continue;
+        cmd.template add<0>(best, -damage[i]);
+        cmd.template emit<1>(p[i]);
+        cmd.destroy(ids[i]);
+    }
+}
+
+// Terms: health, position (read). Commands: Event(position). Destroys each
+// entity whose health is at or below zero and emits its position.
+template<class T> void die(Rows<Read<float>, Read<T>> rows, float, Params, Commands<Event<T>> cmd) {
+    auto health = rows.template col<0>();
+    auto p = rows.template col<1>();
+    const Id *ids = rows.ids();
+    for (size_t i = 0; i < rows.size(); ++i)
+        if (health[i] <= 0) {
+            cmd.template emit<0>(p[i]);
+            cmd.destroy(ids[i]);
+        }
+}
+
 const Registrar builtins[] = {
     {"move_f32", move<float>},
     {"move_vec2", move<Vec2>},
@@ -135,5 +222,12 @@ const Registrar builtins[] = {
     {"separate_vec3", separate<Vec3>, 2, 1},
     {"bounce_vec2", bounce<Vec2>},
     {"bounce_vec3", bounce<Vec3>},
+    {"expire", expire},
+    {"fire_vec2", fire<Vec2>, 2},
+    {"fire_vec3", fire<Vec3>, 2},
+    {"hit_vec2", hit<Vec2>, 1, 1},
+    {"hit_vec3", hit<Vec3>, 1, 1},
+    {"die_vec2", die<Vec2>},
+    {"die_vec3", die<Vec3>},
 };
 } // namespace

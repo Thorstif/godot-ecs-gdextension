@@ -146,6 +146,7 @@ func test_all():
 	test_grid()
 	test_resources()
 	test_culling()
+	test_commands()
 
 func test_native_kernels():
 	w = World.new()
@@ -394,3 +395,64 @@ func test_culling():
 		w.spawn({"q": Vector3(0, 0, z)})
 	check(w.transforms("q", [], [], {"cull": AABB(Vector3(-1, -1, -1), Vector3(2, 2, 2))}).size() == 12,"AABB cull")
 	w.close()
+
+func battle_world(limit: int = 1000000) -> void:
+	w = World.new()
+	w.define_value("p", World.VEC2_F32)
+	w.define_value("v", World.VEC2_F32)
+	for key in ["cooldown", "life", "damage", "health"]:
+		w.define_value(key, World.F32)
+	w.define_value("team", World.I32)
+	w.define_value("ship", World.TAG)
+	w.define_value("shot", World.TAG)
+	w.native_command_limit = limit
+	w.define_prefab("bullet", {"p": null, "v": null, "life": 1.0, "damage": 10.0, "team": 0, "shot": null})
+	w.define_event("hits", {"at": World.VEC2_F32})
+	w.define_event("deaths", {"at": World.VEC2_F32})
+
+func test_commands():
+	battle_world()
+	check(w.define_prefab("bullet", {"p": null}) != OK and w.define_prefab("bad", {"nope": 1}) != OK and w.define_prefab("bad", {"life": "x"}) != OK and w.define_prefab("bad", {"shot": 1}) != OK and w.define_prefab("bad", {}) != OK,"prefab validation")
+	check(w.define_event("bad", {}) != OK and w.define_event("bad", {"x": World.TAG}) != OK and w.define_event("hits", {"x": World.I32}) != OK,"event validation")
+	var fire := PackedFloat32Array([0.5, 20.0])
+	check(w.add_native_system("bad", "fire_vec2", ["cooldown", "p", "v"], [], [], [], fire) != OK and w.last_error().contains("expects 1 command slots"),"command slot count checked")
+	check(w.add_native_system("bad", "fire_vec2", ["cooldown", "p", "v"], [], [], [], fire, [], [], [["bullet", "p"]]) != OK and w.add_native_system("bad", "fire_vec2", ["cooldown", "p", "v"], [], [], [], fire, [], [], [["nope", "p", "v"]]) != OK,"spawn slot binding checked")
+	check(w.add_native_system("bad", "fire_vec2", ["cooldown", "p", "v"], [], [], [], fire, [], [], [["bullet", "p", "p"]]) != OK and w.add_native_system("bad", "die_vec2", ["health", "p"], [], [], [], PackedFloat32Array(), [], [], ["health"]) != OK,"spawn columns distinct, event slot needs a channel")
+	check(w.add_hits("bad", "p", "damage", "team", "nogrid", "health", "hits", 1.0) != OK and w.add_deaths("bad", "health", "p", "nope") != OK,"battle helpers validate")
+	w.add_movement("move", "p", "v")
+	check(w.add_grid("targets", "p", 2.0, ["health"], [], ["move"], "team") == OK,"target grid")
+	check(w.add_fire("fire", "cooldown", "p", "v", "bullet", 0.5, 20.0, ["ship"], [], ["move"]) == OK,"fire")
+	check(w.add_hits("hit", "p", "damage", "team", "targets", "health", "hits", 1.0, ["shot"], [], ["move"]) == OK,"hits")
+	check(w.add_deaths("die", "health", "p", "deaths", ["ship"]) == OK and w.add_expire("expire", "life", ["shot"]) == OK,"deaths and expiry")
+	check(w.freeze() == OK,"battle freezes")
+	check(w.define_prefab("late", {"p": null}) != OK and w.define_event("late", {"x": World.I32}) != OK,"prefabs and events before freeze")
+	var blue: int = w.spawn({"p": Vector2(0, 0), "v": Vector2(1, 0), "cooldown": 0.0, "health": 15.0, "team": 0, "ship": true})
+	var red: int = w.spawn({"p": Vector2(3, 0), "v": Vector2(0, 0), "cooldown": 0.0, "health": 15.0, "team": 1, "ship": true})
+	check(w.step(0.1) == OK and w.count(["shot"]) == 1 and w.event_count("hits") == 0,"a shot spawns at the end of the step")
+	check(w.column("v", ["shot"])[0] == Vector2(20, 0) and w.column("life", ["shot"])[0] == 1.0,"shot takes prefab values and kernel columns")
+	check(w.step(0.1) == OK and w.count(["shot"]) == 0 and w.event_count("hits") == 1,"the shot hits and is destroyed")
+	var hit: Dictionary = w.events("hits")
+	check(hit.keys() == ["at"] and hit.at is PackedVector2Array and hit.at.size() == 1 and is_equal_approx(hit.at[0].x, 2.1),"events by field name")
+	check(w.column("health", ["ship"])[1] == 5.0 and w.column("health", ["ship"])[0] == 15.0,"damage applied to the enemy only")
+	var hits := 1
+	var deaths := 0
+	var shots := 0
+	var failures := 0
+	for i in 18:
+		failures += int(w.step(0.1) != OK)
+		hits += w.event_count("hits")
+		deaths += w.event_count("deaths")
+		shots = maxi(shots, w.count(["shot"]))
+	check(failures == 0 and hits == 2 and deaths == 1 and not w.alive(red) and w.alive(blue),"second hit kills, death emits once")
+	check(shots <= 2 and w.events("deaths").at.size() == 0,"shots expire; events last one step")
+	check(w.events("nope").is_empty() and w.last_error().contains("Unknown event channel"),"unknown channel")
+	w.close()
+	# The per-step limit fails the step and discards the commands.
+	battle_world(1)
+	w.add_fire("fire", "cooldown", "p", "v", "bullet", 0.5, 20.0, ["ship"])
+	w.freeze()
+	for i in 2:
+		w.spawn({"p": Vector2(i, 0), "v": Vector2(1, 0), "cooldown": 0.0, "ship": true})
+	check(w.step(0.1) != OK and w.last_error().contains("Native command limit") and w.count(["shot"]) == 0,"native command limit")
+	w.close()
+

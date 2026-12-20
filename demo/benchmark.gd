@@ -58,6 +58,40 @@ func benchmark_churn() -> bool:
 		churn_world.close()
 	return true
 
+# The same churn from native kernels: 1024 ships fire every step and shots
+# expire after 9 steps, so 1024 entities spawn and 1024 die per step at 10240.
+func benchmark_native_churn() -> bool:
+	var w := World.new()
+	w.define_value("p", World.VEC2_F32)
+	w.define_value("v", World.VEC2_F32)
+	w.define_value("cooldown", World.F32)
+	w.define_value("life", World.F32)
+	w.define_value("ship", World.TAG)
+	w.define_value("shot", World.TAG)
+	w.define_prefab("shot", {"p": null, "v": null, "life": 9.0 / 64, "shot": null})
+	w.add_movement("move", "p", "v", ["shot"])
+	w.add_expire("expire", "life", ["shot"], [], ["move"])
+	w.add_fire("fire", "cooldown", "p", "v", "shot", 1.0 / 64, 100.0, ["ship"], [], ["expire"])
+	w.freeze()
+	var v := PackedVector2Array()
+	v.resize(1024)
+	v.fill(Vector2(1, 0))
+	w.spawn_many({"v": v}, ["p", "cooldown", "ship"])
+	var samples := PackedFloat64Array()
+	for i in 70:
+		var t := Time.get_ticks_usec()
+		var ok: int = w.step(1.0 / 64)
+		var elapsed := Time.get_ticks_usec() - t
+		if ok != OK or (i >= 10 and w.count() != 10240):
+			printerr(w.last_error(), " ", w.count())
+			return false
+		if i >= 10:
+			samples.append(elapsed)
+	samples.sort()
+	print("churn 1024 of 10k, native commands: p50 %.0f us  p95 %.0f us" % [samples[29], samples[56]])
+	w.close()
+	return true
+
 # Uniform 2D swarm at a density of about 8 neighbours per query radius.
 func benchmark_grid() -> bool:
 	var rng := RandomNumberGenerator.new()
@@ -161,6 +195,9 @@ func _init():
 		print("%s 10k Vector2, step only: p50 %.0f us  p95 %.0f us  callbacks %d" % ["script" if scripted else "native",samples[99],samples[189],w.callbacks])
 		w.close()
 	if not benchmark_churn():
+		quit(1)
+		return
+	if not benchmark_native_churn():
 		quit(1)
 		return
 	if not benchmark_grid():

@@ -6,7 +6,9 @@ enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9
 	RETIRED_13, REMAINING, KERNEL_FIND, KERNEL_TERMS, KERNEL_TERM, KERNEL_PARAMS, KERNEL_RUN, KERNEL_COUNT, KERNEL_NAME,
 	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD, TRANSFORMS_EX, KERNEL_GRIDS, GRID_DEFINE,
 	GRID_BUILD, GRID_QUERY, GRID_TAKE, RESOURCE_DEFINE, RESOURCE_GET, RESOURCE_SET, KERNEL_RESOURCES, KERNEL_RESOURCE,
-	VISIBLE }
+	VISIBLE, COMMAND_SLOTS, COMMAND_SLOT, PREFAB_DEFINE, PREFAB_VALUE, CHANNEL_DEFINE, SLOT_BIND, COMMANDS_APPLY,
+	COMMANDS_DISCARD, EVENT_ROWS, EVENT_COLUMN, COMMAND_LIMIT }
+enum { SPAWN_SLOT = 1, EVENT_SLOT, TAG_SLOT, FIELD_SLOT }
 const NEARBY_OPTIONS := ["limit", "key", "other_key"]
 const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "alpha", "cull", "cull_margin"]
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
@@ -19,6 +21,8 @@ var batch_size := 512
 var scratch_limit := 16 * 1024 * 1024
 var command_limit := 65536
 var event_limit := 65536
+## Commands plus event rows native kernels may record per step; set before freeze.
+var native_command_limit := 1000000
 var tick := 0
 var callbacks := 0
 var staged_bytes := 0
@@ -29,6 +33,8 @@ var _systems := {}
 var _grids := {} # Grid label -> native grid index.
 var _resources := {} # Resource key -> native resource index.
 var _resource_kinds := {}
+var _prefabs := {} # Prefab key -> [native index, mask].
+var _channels := {} # Event channel key -> [native index, field names, kinds].
 var _order := []
 var _pending := []
 var _queued := 0 # Entity operations in _pending, counted against command_limit.
@@ -62,6 +68,8 @@ func close() -> void:
 	_grids.clear()
 	_resources.clear()
 	_resource_kinds.clear()
+	_prefabs.clear()
+	_channels.clear()
 	_order.clear()
 	_events.clear()
 	_outbox.clear()
@@ -563,7 +571,7 @@ func native_systems() -> PackedStringArray:
 ## argument take one resource key per resource term, in order.
 func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		required: Array = [], excluded: Array = [], after: Array = [],
-		params := PackedFloat32Array(), grids: Array = [], resources: Array = []) -> Error:
+		params := PackedFloat32Array(), grids: Array = [], resources: Array = [], commands: Array = []) -> Error:
 	if not _db or _frozen:
 		return _fail("Invalid system definition")
 	var id: int = _db.op(Op.KERNEL_FIND, String(kernel))
@@ -600,6 +608,9 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		if not _resources.has(key) or _resource_kinds[key] != (term & 255) or resources.count(key) != 1:
 			return _fail("%s resource %d needs a distinct %s resource" % [kernel, j, SUFFIX.get(term & 255, str(term & 255))])
 		resource_code |= _resources[key] << (6 * j)
+	var command_code := _bind_commands(id, kernel, commands)
+	if command_code < 0:
+		return ERR_INVALID_DATA
 	var reads := []
 	var writes := []
 	var code := terms << 48
@@ -616,8 +627,135 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 	var status := _register(label, reads, writes, Callable(), required, excluded, order, true)
 	if status == OK:
 		_systems[label].merge({"kernel": id, "fields": code, "grids": grid_code, "resources": resource_code,
-			"params": params.duplicate()})
+			"commands": command_code, "params": params.duplicate()})
 	return status
+
+# Binds one entry of commands per command slot the kernel declares, in order:
+# Spawn: [prefab, column...] (or the prefab alone when it takes no values);
+# Event: an event channel; Tag: a TAG column; Field: a value column.
+# Returns base | count << 32, or -1 after _fail.
+func _bind_commands(id: int, kernel: StringName, commands: Array) -> int:
+	var slots: int = _db.op(Op.COMMAND_SLOTS, id)
+	if commands.size() != slots:
+		_fail("%s expects %d command slots, got %d" % [kernel, slots, commands.size()])
+		return -1
+	var base := 0
+	for j in slots:
+		var code: int = _db.op(Op.COMMAND_SLOT, id, j)
+		var kind := code & 15
+		var n := (code >> 4) & 15
+		var item = commands[j]
+		var target := -1
+		var fields := 0
+		var ok := false
+		match kind:
+			SPAWN_SLOT:
+				var parts: Array = item if item is Array else [item]
+				ok = not parts.is_empty() and _prefabs.has(parts[0]) and parts.size() == n + 1
+				if ok:
+					target = _prefabs[parts[0]][0]
+					fields = n << 48
+					for t in n:
+						var key = parts[t + 1]
+						var want := (code >> (8 + 3 * t)) & 7
+						if _kinds.get(key, -1) != want or parts.count(key) != 1 or (_prefabs[parts[0]][1] & (1 << _fields[key])) == 0:
+							ok = false
+							break
+						fields |= _fields[key] << (6 * t)
+				if not ok:
+					_fail("%s command %d needs a prefab and %d of its value columns, typed %s" % [kernel, j, n,
+						", ".join(range(n).map(func(t): return SUFFIX.get((code >> (8 + 3 * t)) & 7, "int")))])
+			EVENT_SLOT:
+				ok = _channels.has(item) and _channels[item][2].size() == n
+				for t in n:
+					ok = ok and _channels[item][2][t] == (code >> (8 + 3 * t)) & 7
+				if ok:
+					target = _channels[item][0]
+				else:
+					_fail("%s command %d needs an event channel with %d matching fields" % [kernel, j, n])
+			TAG_SLOT:
+				ok = _kinds.get(item, -1) == TAG
+				if ok:
+					target = _fields[item]
+				else:
+					_fail("%s command %d needs a TAG column" % [kernel, j])
+			FIELD_SLOT:
+				ok = _kinds.get(item, -1) == (code >> 8) & 7
+				if ok:
+					target = _fields[item]
+				else:
+					_fail("%s command %d needs a %s column" % [kernel, j, SUFFIX.get((code >> 8) & 7, "int")])
+		if not ok:
+			return -1
+		var slot: int = _db.op(Op.SLOT_BIND, kind, target, fields)
+		if slot < 0:
+			_fail("Too many command slots")
+			return -1
+		if j == 0:
+			base = slot
+	return base | (slots << 32)
+
+## Defines a prefab that native kernels can spawn: data maps each component to
+## its starting value, or to null for a tag or a zero value. A kernel's Spawn
+## slot then sets the columns it binds. Up to 1024 prefabs, before freeze.
+func define_prefab(key: StringName, data: Dictionary) -> Error:
+	if _frozen or not _db or key.is_empty() or _prefabs.has(key) or data.is_empty() or _unknown(data.keys()):
+		return _fail("Invalid prefab definition or world already frozen")
+	for field in data:
+		if data[field] != null and (_kinds[field] == TAG or not _valid_value(field, data[field])):
+			return _fail("Invalid prefab value for " + str(field))
+	var bits := _mask(data.keys())
+	var index: int = _db.op(Op.PREFAB_DEFINE, bits)
+	if index < 0:
+		return _fail("Invalid prefab or too many prefabs")
+	for field in data:
+		if data[field] != null:
+			var value := _array(_kinds[field], 1)
+			value[0] = data[field]
+			if not _db.op(Op.PREFAB_VALUE, index, _fields[field], value):
+				return _fail("Invalid prefab value for " + str(field))
+	_prefabs[key] = [index, bits]
+	return OK
+
+## Defines an event channel that native kernels emit rows to: fields maps names
+## to kinds (I32, I64, F32, VEC2_F32 or VEC3_F32), 1 to 8 of them, in the order
+## the kernel's Event<...> lists them. Up to 256 channels, before freeze.
+func define_event(key: StringName, fields: Dictionary) -> Error:
+	if _frozen or not _db or key.is_empty() or _channels.has(key) or fields.is_empty() or fields.size() > 8:
+		return _fail("Invalid event definition or world already frozen")
+	var kinds := []
+	var code := fields.size() << 48
+	for name in fields:
+		var kind = fields[name]
+		if not kind is int or kind < I32 or kind > VEC3_F32:
+			return _fail("Invalid event field kind for " + str(name))
+		code |= kind << (6 * kinds.size())
+		kinds.append(kind)
+	var index: int = _db.op(Op.CHANNEL_DEFINE, code)
+	if index < 0:
+		return _fail("Too many event channels")
+	_channels[key] = [index, fields.keys(), kinds]
+	return OK
+
+## Rows native kernels emitted to the channel during the last completed step,
+## as a Dictionary of field name -> packed array, in emission order. They stay
+## readable until the next step completes, including from script systems.
+func events(key: StringName) -> Dictionary:
+	if not _db or not _channels.has(key):
+		_fail("Unknown event channel: %s" % key)
+		return {}
+	var channel: Array = _channels[key]
+	var rows: int = _db.op(Op.EVENT_ROWS, channel[0])
+	var result := {}
+	for j in channel[1].size():
+		result[channel[1][j]] = _db.op(Op.EVENT_COLUMN, channel[0], j, _array(channel[2][j], rows))
+	return result
+
+## Number of rows the channel holds from the last completed step.
+func event_count(key: StringName) -> int:
+	if not _db or not _channels.has(key):
+		return 0
+	return _db.op(Op.EVENT_ROWS, _channels[key][0])
 
 ## Defines a world resource: one value of kind I32, I64, F32, VEC2_F32 or VEC3_F32
 ## shared by the whole world, such as arena bounds or a team's score. It starts
@@ -664,6 +802,44 @@ func add_bounce(label: StringName, pos: StringName, velocity: StringName, low: S
 		return _fail("Bounce requires matching VEC2_F32 or VEC3_F32 columns")
 	return add_native_system(label, "bounce_" + SUFFIX[_kinds[pos]], [pos, velocity], required, excluded, after,
 		PackedFloat32Array(), [], [low, high])
+
+## Counts an F32 lifetime column down in seconds and destroys each entity at
+## the end of the step in which it reaches zero.
+func add_expire(label: StringName, life: StringName, required: Array = [], excluded: Array = [],
+		after: Array = []) -> Error:
+	return add_native_system(label, "expire", [life], required, excluded, after)
+
+## Fires a prefab along each entity's velocity every interval seconds, at speed.
+## cooldown is an F32 column; the prefab must have pos and velocity, which the
+## shot sets. Entities at rest hold fire.
+func add_fire(label: StringName, cooldown: StringName, pos: StringName, velocity: StringName,
+		prefab: StringName, interval: float, speed: float, required: Array = [], excluded: Array = [],
+		after: Array = []) -> Error:
+	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32] or _kinds.get(pos) != _kinds.get(velocity):
+		return _fail("Fire requires matching VEC2_F32 or VEC3_F32 columns")
+	return add_native_system(label, "fire_" + SUFFIX[_kinds[pos]], [cooldown, pos, velocity], required, excluded,
+		after, PackedFloat32Array([interval, speed]), [], [], [[prefab, pos, velocity]])
+
+## Projectiles hit the nearest entity of another team in grid within radius:
+## they subtract damage (F32) from its health (F32), emit their position on the
+## event channel (one VEC2_F32 or VEC3_F32 field) and are destroyed at the end
+## of the step. team is the projectiles' I32 column; grid must be keyed by team.
+func add_hits(label: StringName, pos: StringName, damage: StringName, team: StringName, grid: StringName,
+		health: StringName, event: StringName, radius: float, required: Array = [], excluded: Array = [],
+		after: Array = []) -> Error:
+	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32]:
+		return _fail("Hits require a VEC2_F32 or VEC3_F32 position")
+	return add_native_system(label, "hit_" + SUFFIX[_kinds[pos]], [pos, damage, team], required, excluded,
+		after, PackedFloat32Array([radius]), [grid], [], [health, event])
+
+## Destroys each entity whose F32 health is at or below zero at the end of the
+## step, emitting its position on the event channel.
+func add_deaths(label: StringName, health: StringName, pos: StringName, event: StringName,
+		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
+	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32]:
+		return _fail("Deaths require a VEC2_F32 or VEC3_F32 position")
+	return add_native_system(label, "die_" + SUFFIX[_kinds[pos]], [health, pos], required, excluded, after,
+		PackedFloat32Array(), [], [], [event])
 
 ## Spatial grid over a VEC2_F32 or VEC3_F32 column, rebuilt natively as a system
 ## of its own each step. Rows need pos (and key, when given) plus required and
@@ -781,6 +957,7 @@ func freeze() -> Error:
 				break
 		if previous == done.size():
 			return _fail("Dependency cycle or unknown predecessor")
+	_db.op(Op.COMMAND_LIMIT, maxi(native_command_limit, 1))
 	_frozen = true
 	return OK
 
@@ -854,7 +1031,8 @@ func step(dt: float) -> Error:
 			if _db.op(Op.GRID_BUILD, sys.grid) < 0:
 				_fail("Grid rebuild failed")
 		elif sys.native:
-			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, sys.resources, dt, sys.params):
+			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, sys.resources,
+					sys.commands, dt, sys.params):
 				_fail("Native kernel rejected its binding")
 		else:
 			_script(sys, dt)
@@ -863,6 +1041,13 @@ func step(dt: float) -> Error:
 			break
 	if not _fault:
 		_commit()
+	# Native commands apply after the script log, in the order kernels recorded them.
+	if not _fault:
+		match _db.op(Op.COMMANDS_APPLY):
+			0: _fail("Native command limit reached (%d commands and events per step)" % native_command_limit)
+			-1: _fail("Insufficient spawn capacity for native commands")
+	else:
+		_db.op(Op.COMMANDS_DISCARD)
 	if not _fault:
 		tick += 1
 		_events = _outbox

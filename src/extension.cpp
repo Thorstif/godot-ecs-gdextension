@@ -96,6 +96,7 @@ struct Instance {
     std::vector<Grid> grids;
     std::vector<Neighbor> found; // Script query scratch.
     int64_t visible = 0;         // Rows kept by the last transforms call.
+    CommandState commands;       // Deferred kernel commands and event channels.
 };
 // Borrows a packed array argument of one exact type for the duration of a call.
 struct Packed {
@@ -147,9 +148,16 @@ double real(C p){
 // 32 take query hits (PackedInt64Array sized to the count), 33 define resource (kind),
 // 34 get resource (index, packed array of 1), 35 set resource (index, packed array of 1),
 // 36 kernel resource count, 37 kernel resource term kind|write<<8,
-// 38 rows kept by the last transforms call.
-// Op 19 binds resources after grids, op 27 culls by planes (PackedFloat32Array,
-// 4 floats each) with a margin FLOAT before its output buffer.
+// 38 rows kept by the last transforms call, 39 kernel command slot count,
+// 40 kernel command slot (kind | count<<4 | value kind t << (8+3t)), 41 define prefab
+// (mask), 42 prefab value (prefab, field, packed array of 1), 43 define event channel
+// (kinds encoded like fields), 44 bind command slot (kind, target, encoded fields),
+// 45 apply commands (1 applied, 0 over the limit, -1 short of spawn capacity; both
+// failures discard), 46 discard commands, 47 event rows (channel), 48 event column
+// (channel, field, packed array sized to the rows), 49 set command limit (records).
+// Op 19 binds resources after grids and command slots (base | count<<32) after
+// resources; op 27 culls by planes (PackedFloat32Array, 4 floats each) with a
+// margin FLOAT before its output buffer.
 void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExtensionCallError *error){
     auto &inst=*static_cast<Instance*>(instance);
     auto &world=inst.world;
@@ -160,14 +168,16 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     };
     if(argc<1 || variant_get_type(args[0])!=T(INT)) return reply(-1);
     auto op=integer(args[0]);
-    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,9,1,2,2,4,4,2,2,11,2,6,2,7,2,2,3,3,2,3,1};
+    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,10,1,2,2,4,4,2,2,11,2,6,2,7,2,2,3,3,2,3,1,
+                            2,3,2,4,2,4,1,1,2,4,2};
     // Trailing non-integer arguments: packed arrays, floats, a Vector3 or a String.
-    constexpr int tails[]={0,0,0,0,0,0,1,1,1,1,0,0,1,1,0,1,0,0,0,2,0,0,1,1,2,1,1,4,0,1,0,2,1,0,1,1,0,0,0};
+    constexpr int tails[]={0,0,0,0,0,0,1,1,1,1,0,0,1,1,0,1,0,0,0,2,0,0,1,1,2,1,1,4,0,1,0,2,1,0,1,1,0,0,0,
+                           0,0,0,1,0,0,0,0,0,1,0};
     constexpr int ops=int(sizeof(counts)/sizeof(counts[0]));
     static_assert(sizeof(tails)==sizeof(counts),"one tail count per opcode");
     if(op<0 || op>=ops || argc!=counts[op]) return reply(-1);
     const int trailing=tails[op];
-    int64_t a[8]{};
+    int64_t a[10]{};
     for(int j=1;j<argc-trailing;++j){
         if(variant_get_type(args[j])!=T(INT)) return reply(-1);
         a[j]=integer(args[j]);
@@ -212,25 +222,28 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
         }
         case 19: {
             // id, required, excluded, encoded fields, encoded grids, encoded resources,
-            // dt, PackedFloat32Array params
+            // command slots (base | count<<32), dt, PackedFloat32Array params
             int fields[MAX_TERMS], grid_ids[MAX_KERNEL_GRIDS], res_ids[MAX_TERMS];
             int n=decode_fields(a[4],fields), g=decode_grids(a[5],grid_ids), r=decode_fields(a[6],res_ids);
-            if(n<0 || g<0 || r<0 || variant_get_type(args[7])!=T(FLOAT) || variant_get_type(args[8])!=T(PACKED_FLOAT32_ARRAY))
+            const int64_t slot_base=a[7] & 0xffffffff, slot_count=a[7]>>32;
+            if(n<0 || g<0 || r<0 || a[7]<0 || slot_count>MAX_COMMAND_SLOTS || slot_base>MAX_BOUND_SLOTS ||
+               variant_get_type(args[8])!=T(FLOAT) || variant_get_type(args[9])!=T(PACKED_FLOAT32_ARRAY))
                 return reply(0);
             const Grid *bound[MAX_KERNEL_GRIDS];
             for(int j=0;j<g;++j){
                 if(grid_ids[j]>=int(inst.grids.size())) return reply(0);
                 bound[j]=&inst.grids[grid_ids[j]];
             }
-            float dt=float(real(args[7]));
-            auto count=length(args[8]);
+            float dt=float(real(args[8]));
+            auto count=length(args[9]);
             if(!std::isfinite(dt) || count<0 || count>MAX_PARAMS) return reply(0);
             Storage values;
-            get_variant_to_type_constructor(T(PACKED_FLOAT32_ARRAY))(&values,const_cast<V>(args[8]));
+            get_variant_to_type_constructor(T(PACKED_FLOAT32_ARRAY))(&values,const_cast<V>(args[9]));
             Params params;
             params.count=size_t(count);
             params.data=count ? static_cast<const float*>(first_const(F32,&values)) : nullptr;
-            bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params,Grids{bound,g},res_ids,r);
+            bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params,Grids{bound,g},res_ids,r,
+                               &inst.commands,int(slot_base),int(slot_count));
             variant_get_ptr_destructor(T(PACKED_FLOAT32_ARRAY))(&values);
             return reply(ok);
         }
@@ -359,6 +372,103 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             return reply(k->resources[a[2]].kind | (k->resources[a[2]].write ? 256 : 0));
         }
         case 38: return reply(inst.visible);
+        case 39: {
+            auto k=Registry::get().at(a[1]);
+            return reply(k ? k->command_count : -1);
+        }
+        case 40: {
+            auto k=Registry::get().at(a[1]);
+            if(!k || a[2]<0 || a[2]>=k->command_count) return reply(-1);
+            const SlotDecl &d=k->commands[a[2]];
+            int64_t code=d.kind | (int64_t(d.count)<<4);
+            for(int j=0;j<d.count;++j) code|=int64_t(d.kinds[j])<<(8+3*j);
+            return reply(code);
+        }
+        case 41: {
+            auto &cs=inst.commands;
+            if(!world.valid(a[1]) || cs.prefabs.size()>=size_t(MAX_PREFABS)) return reply(-1);
+            cs.prefabs.push_back(Prefab{a[1],{}});
+            return reply(int64_t(cs.prefabs.size())-1);
+        }
+        case 42: {
+            auto &cs=inst.commands;
+            if(a[1]<0 || a[1]>=int64_t(cs.prefabs.size()) || !field_index(a[2])) return reply(0);
+            Prefab &pf=cs.prefabs[size_t(a[1])];
+            int field=int(a[2]), kind=world.kind(field);
+            if(kind<=TAG || !(pf.mask & bit(field))) return reply(0);
+            Packed value(args[3],packed[kind]);
+            if(!value.ok || value.n!=1) return reply(0);
+            std::array<Bytes,16> bytes{};
+            std::memcpy(bytes.data(),first_const(kind,&value.s),width[kind]);
+            for(auto &v:pf.values) if(v.first==field) { v.second=bytes; return reply(1); }
+            pf.values.emplace_back(field,bytes);
+            return reply(1);
+        }
+        case 43: {
+            auto &cs=inst.commands;
+            int kinds[MAX_TERMS];
+            int n=decode_fields(a[1],kinds);
+            if(n<1 || cs.channels.size()>=size_t(MAX_CHANNELS)) return reply(-1);
+            Channel c;
+            c.fields=n;
+            for(int j=0;j<n;++j){
+                if(kinds[j]<=TAG || kinds[j]>=KINDS) return reply(-1);
+                c.kinds[j]=kinds[j];
+            }
+            cs.channels.push_back(std::move(c));
+            return reply(int64_t(cs.channels.size())-1);
+        }
+        case 44: {
+            auto &cs=inst.commands;
+            int fields[MAX_TERMS];
+            int n=decode_fields(a[3],fields);
+            if(n<0 || cs.slots.size()>=size_t(MAX_BOUND_SLOTS)) return reply(-1);
+            Slot s;
+            s.kind=int(a[1]);
+            s.target=int(a[2]<0 || a[2]>MAX_BOUND_SLOTS ? -1 : a[2]);
+            s.count=n;
+            for(int j=0;j<n;++j) s.fields[j]=fields[j];
+            bool ok=false;
+            switch(s.kind){
+                case SPAWN_SLOT: ok=s.target>=0 && size_t(s.target)<cs.prefabs.size(); break;
+                case EVENT_SLOT: ok=s.target>=0 && size_t(s.target)<cs.channels.size() && n==0; break;
+                case TAG_SLOT: ok=n==0 && s.target>=0 && s.target<MAX_FIELDS && world.kind(s.target)==TAG; break;
+                case FIELD_SLOT: ok=n==0 && s.target>=0 && s.target<MAX_FIELDS && world.kind(s.target)>TAG; break;
+            }
+            if(!ok) return reply(-1);
+            cs.slots.push_back(s);
+            return reply(int64_t(cs.slots.size())-1);
+        }
+        case 45: {
+            auto &cs=inst.commands;
+            if(cs.overflowed()) { cs.discard(); return reply(0); }
+            if(cs.spawns()>size_t(world.remaining())) { cs.discard(); return reply(-1); }
+            cs.apply(world);
+            return reply(1);
+        }
+        case 46: inst.commands.discard(); return reply(1);
+        case 47: {
+            auto &cs=inst.commands;
+            if(a[1]<0 || a[1]>=int64_t(cs.channels.size())) return reply(-1);
+            return reply(int64_t(cs.channels[size_t(a[1])].ready_rows));
+        }
+        case 48: {
+            auto &cs=inst.commands;
+            if(a[1]<0 || a[1]>=int64_t(cs.channels.size())) return reply(0);
+            const Channel &c=cs.channels[size_t(a[1])];
+            if(a[2]<0 || a[2]>=c.fields) return reply(0);
+            int kind=c.kinds[a[2]];
+            Packed column(args[3],packed[kind]);
+            if(!column.ok || column.n!=int64_t(c.ready_rows)) return reply(0);
+            if(column.n) std::memcpy(first(kind,&column.s),c.ready[a[2]].data(),c.ready[a[2]].size());
+            variant_destroy(out);
+            get_variant_from_type_constructor(packed[kind])(out,&column.s);
+            return;
+        }
+        case 49:
+            if(a[1]<1) return reply(0);
+            inst.commands.limit=size_t(a[1]);
+            return reply(1);
         case 20: return reply(Registry::get().size());
         case 21: {
             auto k=Registry::get().at(a[1]);
