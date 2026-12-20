@@ -10,7 +10,17 @@ jobs:
       matrix:
         backend: [dense, flecs]
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout initializes a SHA-1 repository and cannot fetch from
+      # this SHA-256 repository, so check out the commit with plain git.
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - name: Verify vendored Flecs
         run: sha256sum -c third_party/flecs/SHA256SUMS
       - name: Install stock editor
@@ -70,7 +80,17 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout initializes a SHA-1 repository and cannot fetch from
+      # this SHA-256 repository, so check out the commit with plain git.
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - name: Verify vendored Flecs
         run: |
           Get-Content third_party/flecs/SHA256SUMS | ForEach-Object {
