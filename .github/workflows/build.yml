@@ -142,8 +142,13 @@ jobs:
         run: |
           test -s site/index.html && test -s site/dense/index.html
           ls -la site site/dense
+      # Name the artifact per attempt: re-running a failed deploy otherwise
+      # leaves two "github-pages" artifacts and deploy-pages refuses both.
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+          name: github-pages-${{ github.run_attempt }}
       - id: deploy
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
