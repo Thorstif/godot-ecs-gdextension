@@ -24,7 +24,8 @@ case "$backend" in
   flags+=(-DSIM_FLECS -I"$dir")
   "$cc" -std=gnu99 "${flags[@]}" -c "$dir/flecs.c" -o "build/flecs-$mode.o"
   objects+=("build/flecs-$mode.o")
-  if [[ $mode == windows ]]; then objects+=(-lws2_32); fi;;
+  # MSVC auto-links these via #pragma comment(lib); MinGW needs them explicitly.
+  if [[ $mode == windows ]]; then objects+=(-lws2_32 -ldbghelp); fi;;
  dense) ;;
  *) exit 1;;
 esac
