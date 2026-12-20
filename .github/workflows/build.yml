@@ -112,3 +112,38 @@ jobs:
           path: |
             demo/addons/sim_ecs/
             build/*.log
+  # Publish the tested web exports for phone qualification (design section 09).
+  # Flecs at the site root, dense under /dense/. GitHub Pages serves HTTPS with
+  # application/wasm but cannot send COOP/COEP, so this is the non-isolated case.
+  # One-time setup: Settings > Pages > Source: GitHub Actions.
+  pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [verify, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-flecs
+          path: site
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dense
+          path: site/dense
+      - name: Check site
+        run: |
+          test -s site/index.html && test -s site/dense/index.html
+          ls -la site site/dense
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -151,6 +151,10 @@ Install the matching Godot 4.7.2 export templates and activate Emscripten 4.0.20
 
 Publish the complete web output over HTTPS with application/wasm. Use the Compatibility renderer, extension support on, threads off. Test a physical iPhone and Android device, both directly and embedded. Collect the browser console, template name, actual isolation status, cold/warm starts, background resume, rotation and sustained frame timings. The printed hash identifies the extension binary, not the entire export. The template label is the intended preset. Verify the installed template independently.
 
+### Phone testing via GitHub Pages
+
+Every push to main that passes CI publishes the web exports to GitHub Pages: the Flecs build at https://thorstif.github.io/godot-ecs-gdextension/ and the dense build under /dense/. Enable it once under Settings > Pages > Source: GitHub Actions. Open the URL on each phone. The demo runs both numerical fixtures on start and shows the result on the bottom line, and Run tests repeats them. A pass reads PASS  93,750  /  9fc5bab7, followed by the build ID, backend and coi=false. Record the device, OS, browser version, that line, cold and warm start, resume from background and rotation. GitHub Pages cannot send COOP/COEP headers, so it only covers the ordinary HTTPS case. The isolated case needs a host that can set headers.
+
 ## Scope and release status
 
 Both backends passed 58 checks each on Linux x86-64 and on Windows x64 (MSVC). The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. Physical phones, macOS and hosted embeds still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, a native package registry, spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
