@@ -7,7 +7,9 @@ extra=()
 if [[ $backend == flecs ]]; then
  extra=(-DSIM_FLECS -Ithird_party/flecs/distr build/flecs-linux.o)
 fi
-"${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -fno-fast-math -ffp-contract=off tests/core.cpp "${extra[@]}" -o build/core
+shopt -s nullglob
+kernels=(src/builtin_systems.cpp systems/*.cpp)
+"${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -fno-fast-math -ffp-contract=off -Isrc tests/core.cpp "${kernels[@]}" "${extra[@]}" -o build/core
 ./build/core
 run(){
  local name=$1; shift

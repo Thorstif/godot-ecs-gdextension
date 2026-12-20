@@ -134,6 +134,28 @@ func test_all():
 	check(w.column("point",["paused"])[0]==Vector3.ZERO and w.column("point",[],["paused"])[0]==Vector3.UP*0.5,"native filter")
 	check(w.set_column("point",PackedVector2Array())!=OK,"bulk type error")
 	w.close()
+	test_native_kernels()
+
+func test_native_kernels():
+	w = World.new()
+	var kernels: PackedStringArray = w.native_systems()
+	check(kernels.has("move_vec2") and kernels.has("orbit_vec3") and kernels.has("damp_f32"),"kernel registry")
+	w.define_value("pos", World.VEC2_F32)
+	w.define_value("vel", World.VEC2_F32)
+	w.define_value("mass", World.F32)
+	check(w.add_native_system("bad","missing_kernel",["vel"])!=OK,"unknown kernel")
+	check(w.add_native_system("bad","damp_vec2",["vel"])!=OK,"parameter count")
+	check(w.add_native_system("bad","damp_vec2",["mass"],[],[],[],PackedFloat32Array([1.0]))!=OK,"kernel kind check")
+	check(w.add_native_system("bad","move_vec2",["pos"])!=OK,"kernel arity")
+	check(w.add_native_system("bad","move_vec2",["pos","pos"])!=OK,"kernel aliasing")
+	# Registered first but ordered after damping.
+	check(w.add_native_system("move","move_vec2",["pos","vel"],[],[],["damp"])==OK,"bind movement")
+	check(w.add_native_system("damp","damp_vec2",["vel"],[],[],[],PackedFloat32Array([0.5]))==OK,"bind damping")
+	check(w.freeze()==OK,"native freeze")
+	check(w.add_native_system("late","move_vec2",["pos","vel"])!=OK,"no binding after freeze")
+	w.spawn({"pos":Vector2.ZERO,"vel":Vector2(4,-2),"mass":1.0})
+	check(w.step(1.0)==OK and w.column("vel")[0]==Vector2(2,-1) and w.column("pos")[0]==Vector2(2,-1),"native order and params")
+	w.close()
 
 func invalid_commands(batch,_dt):
 	var id = batch.ids()[0]

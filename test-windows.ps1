@@ -14,7 +14,8 @@ try {
     # Native core checks. Never pass /DNDEBUG: the asserts carry side effects.
     $extra = @()
     if ($Backend -eq "flecs") { $extra = @("/DSIM_FLECS", "/Ithird_party/flecs/distr", "build/flecs.obj", "ws2_32.lib") }
-    & cl.exe /nologo /O2 /fp:strict /MT /W3 /EHsc /std:c++17 tests/core.cpp /Fobuild/core.obj /Febuild/core.exe @extra
+    $kernels = @(Get-ChildItem src/builtin_systems.cpp, systems/*.cpp -ErrorAction SilentlyContinue | Resolve-Path -Relative)
+    & cl.exe /nologo /O2 /fp:strict /MT /W3 /EHsc /std:c++17 /Isrc tests/core.cpp @kernels /Fobuild\ /Febuild/core.exe @extra
     if ($LASTEXITCODE -ne 0) { throw "Native test build failed" }
     & .\build\core.exe
     if ($LASTEXITCODE -ne 0) { throw "Native core tests failed" }

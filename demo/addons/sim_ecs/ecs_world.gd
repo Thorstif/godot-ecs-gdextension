@@ -2,7 +2,10 @@ class_name EcsWorld
 extends RefCounted
 ## Public frontend. Main thread only. Call close() on scene teardown.
 enum { TAG, I32, I64, F32, VEC2_F32, VEC3_F32 }
-enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, INTEGRATE, BACKEND, POPULATE, TRANSFORMS, ORBIT, REMAINING }
+enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9, BACKEND, POPULATE, TRANSFORMS,
+	RETIRED_13, REMAINING, KERNEL_FIND, KERNEL_TERMS, KERNEL_TERM, KERNEL_PARAMS, KERNEL_RUN, KERNEL_COUNT, KERNEL_NAME,
+	KERNEL_PROBLEM }
+const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
 const WIDTH := [0, 4, 8, 4, 8, 12]
 const Batch = preload("res://addons/sim_ecs/ecs_batch.gd")
 var batch_size := 512
@@ -237,19 +240,67 @@ func add_batch_system(label: StringName, reads: Array, writes: Array, callback: 
 		return _fail("Invalid callback")
 	return _register(label, reads, writes, callback, required, excluded, after, false)
 
+## Names of the native kernels compiled into the library.
+func native_systems() -> PackedStringArray:
+	var names := PackedStringArray()
+	if _db:
+		for i in _db.op(Op.KERNEL_COUNT):
+			var name: Variant = _db.op(Op.KERNEL_NAME, i)
+			if name is String: # Disabled kernels report -1.
+				names.append(name)
+	return names
+
+## Binds a registered C++ kernel to columns, one per kernel term and in term order.
+## Kinds and the parameter count must match the kernel's signature. Write terms are
+## the system's writes for ordering purposes. See src/native.hpp.
+func add_native_system(label: StringName, kernel: StringName, columns: Array,
+		required: Array = [], excluded: Array = [], after: Array = [],
+		params := PackedFloat32Array()) -> Error:
+	if not _db or _frozen:
+		return _fail("Invalid system definition")
+	var id: int = _db.op(Op.KERNEL_FIND, String(kernel))
+	if id < 0:
+		match _db.op(Op.KERNEL_PROBLEM, String(kernel)):
+			1: return _fail("Native kernel %s is registered more than once and disabled" % kernel)
+			2: return _fail("Native kernel %s declares too many parameters" % kernel)
+			3: return _fail("Native kernel %s did not fit in the registry" % kernel)
+		return _fail("Unknown native kernel: " + String(kernel))
+	var terms: int = _db.op(Op.KERNEL_TERMS, id)
+	if columns.size() != terms:
+		return _fail("%s expects %d columns, got %d" % [kernel, terms, columns.size()])
+	if params.size() != _db.op(Op.KERNEL_PARAMS, id):
+		return _fail("%s expects %d parameters, got %d" % [kernel, _db.op(Op.KERNEL_PARAMS, id), params.size()])
+	var reads := []
+	var writes := []
+	var code := terms << 48
+	for j in terms:
+		var key = columns[j]
+		var term: int = _db.op(Op.KERNEL_TERM, id, j)
+		if not _fields.has(key) or _kinds[key] != (term & 255):
+			return _fail("%s term %d needs a %s column" % [kernel, j, SUFFIX.get(term & 255, str(term & 255))])
+		if (term & 256) != 0:
+			writes.append(key)
+		else:
+			reads.append(key)
+		code |= _fields[key] << (6 * j)
+	var status := _register(label, reads, writes, Callable(), required, excluded, after, true)
+	if status == OK:
+		_systems[label].merge({"kernel": id, "fields": code, "params": params.duplicate()})
+	return status
+
+## Linear movement, p += v * dt, for matching F32, VEC2_F32 or VEC3_F32 columns.
 func add_movement(label: StringName, pos: StringName, velocity: StringName,
 		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
 	if _kinds.get(pos, -1) < F32 or _kinds.get(pos) != _kinds.get(velocity):
 		return _fail("Movement requires matching floating-point columns")
-	return _register(label, [velocity], [pos], Callable(), required, excluded, after, true)
+	return add_native_system(label, "move_" + SUFFIX[_kinds[pos]], [pos, velocity], required, excluded, after)
 
 ## Symplectic Euler, unit spring about the origin. Writes both columns.
 func add_orbit(label: StringName, pos: StringName, velocity: StringName,
 		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
-	var status := add_movement(label, pos, velocity, required, excluded, after)
-	if status == OK:
-		_systems[label]["orbit"] = true
-	return status
+	if _kinds.get(pos, -1) < F32 or _kinds.get(pos) != _kinds.get(velocity):
+		return _fail("Orbit requires matching floating-point columns")
+	return add_native_system(label, "orbit_" + SUFFIX[_kinds[pos]], [pos, velocity], required, excluded, after)
 
 func _register(label: StringName, reads: Array, writes: Array, callback: Callable,
 		required: Array, excluded: Array, after: Array, native: bool) -> Error:
@@ -349,8 +400,8 @@ func step(dt: float) -> Error:
 	staged_bytes = 0
 	for sys in _order:
 		if sys.native:
-			if not _db.op(Op.ORBIT if sys.get("orbit", false) else Op.INTEGRATE, _fields[sys.cols[1]], _fields[sys.cols[0]], sys.mask, sys.ex, dt):
-				_fail("Movement failed")
+			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, dt, sys.params):
+				_fail("Native kernel rejected its binding")
 		else:
 			_script(sys, dt)
 		if _fault:

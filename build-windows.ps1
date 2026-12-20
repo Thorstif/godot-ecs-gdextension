@@ -51,7 +51,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Flecs compilation failed" }
         $extra = @("/DSIM_FLECS", "/I$dir", "build/flecs.obj", "ws2_32.lib")
     }
-    & cl.exe @flags /EHsc /std:c++17 /LD src/extension.cpp /Fobuild/extension.obj @extra /link /Brepro "/OUT:$dll" /IMPLIB:build/sim_ecs.lib
+    # The bridge, built-in kernels and any project kernels under systems/.
+    $sources = @(Get-ChildItem src/*.cpp, systems/*.cpp -ErrorAction SilentlyContinue | Resolve-Path -Relative)
+    & cl.exe @flags /EHsc /std:c++17 /Isrc /LD @sources /Fobuild\ @extra /link /Brepro "/OUT:$dll" /IMPLIB:build/sim_ecs.lib
     if ($LASTEXITCODE -ne 0) { throw "Extension build failed" }
 
     # Seed the extension list before the first editor scan (same as prepare.py).

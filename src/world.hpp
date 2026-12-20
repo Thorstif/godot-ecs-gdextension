@@ -245,24 +245,5 @@ public:
         });
         return true;
     }
-    bool integrate(int pos,int vel,float dt,Mask m,Mask ex,bool orbit=false) {
-        if(!valid(m|ex) || pos==vel || kind(pos)<F32 || kind(pos)!=kind(vel)) return false;
-        Mask pair=bit(pos)|bit(vel);
-        size_t w=size(pos);
-        visit(m|pair,ex,pair,[&](const Block &b){
-            for(size_t j=0;j<b.count*w;j+=4) {
-                float p,v;
-                std::memcpy(&p,b.col[pos]+j,4);
-                std::memcpy(&v,b.col[vel]+j,4);
-                if(orbit) {
-                    v=v-p*dt;
-                    std::memcpy(b.col[vel]+j,&v,4);
-                }
-                p=p+v*dt;
-                std::memcpy(b.col[pos]+j,&p,4);
-            }
-        });
-        return true;
-    }
 };
 }

@@ -105,7 +105,39 @@ func _exit_tree() -> void:
     w.close()
 ```
 
-Check Error results during setup too. For mass creation, use populate(["p","v"], 10000) then set_column with a complete matching packed array. See demo/main.gd. A native step calls the bridge once per registered native system. The two supplied kernels are add_movement and add_orbit, both for matching F32, VEC2_F32 or VEC3_F32 columns. Orbit updates velocity and then position. To add another kernel, implement it using World::visit, add its opcode and validated argument handling to src/extension.cpp and expose it in ecs_world.gd. Rebuild the library. The low-level SimStorage.op method is private implementation detail.
+Check Error results during setup too. For mass creation, use populate(["p","v"], 10000) then set_column with a complete matching packed array. See demo/main.gd. add_movement and add_orbit are shortcuts for built-in native kernels; see [Native systems](#native-systems) for writing your own. The low-level SimStorage.op method is private implementation detail.
+
+## Native systems
+
+Hot loops belong in C++ kernels. A kernel is a captureless function over the rows of one matching table, with a typed signature of `Read<T>` and `Write<T>` terms, registered by name with a static `sim::Registrar` (src/native.hpp). Registration needs no change to the bridge or the GDScript facade: put the file in systems/ (or src/) and rebuild. All build scripts compile every .cpp in both folders.
+
+```cpp
+// systems/drag.cpp
+#include "native.hpp"
+namespace {
+using namespace sim;
+// Terms: velocity (written). Params: [drag per second].
+const Registrar drag{"drag_vec2",
+    [](Rows<Write<Vec2>> rows, float dt, Params p) {
+        auto v = rows.col<0>();
+        const float keep = 1.0f - p[0] * dt;
+        for (size_t i = 0; i < rows.size(); ++i) { v[i].x = v[i].x * keep; v[i].y = v[i].y * keep; }
+    }, 1};
+}
+```
+
+```gdscript
+# Before freeze(): one column per term, in term order, then the parameters.
+w.add_native_system(&"drag", &"drag_vec2", [&"v"], [], [], [&"move"], PackedFloat32Array([0.5]))
+```
+
+- Term types are `int32_t`, `int64_t`, `float`, `sim::Vec2` and `sim::Vec3`, matching I32, I64, F32, VEC2_F32 and VEC3_F32. A kernel takes 1 to 8 terms and up to 64 float parameters. `col<I>()` is `T*` for write terms and `const T*` for read terms, valid for that call only. `rows.ids()` gives the rows' entity tokens.
+- add_native_system checks the kernel name, column count and kinds, distinct columns and the parameter count at registration, and the native side checks them again on every run. Write terms count as the system's writes. The optional required, excluded and after arguments work as for script systems.
+- A step crosses the bridge once per native system, then the kernel runs once per nonempty matching table. Kernels make no Godot calls and no per-row allocations, keep no pointers and cannot change structure. Use script systems and commands for spawns and component changes.
+- Built-in kernels: move_f32/vec2/vec3 (position, velocity), orbit_f32/vec2/vec3 (position, velocity, unit spring) and damp_f32/vec2/vec3 (velocity, one parameter: rate per second). EcsWorld.native_systems() lists every available name. If two kernels share a name, all of them are disabled and the extension prints an error at load. If no kernels registered at all, it prints that too.
+- Kernels that feed parity checks should use plain multiply and add. The builds forbid FMA contraction, but std::fma, fast-math and transcendental functions can still differ across platforms.
+
+See systems/README.md for the full rules and a multi-term example.
 
 ## Script systems
 
@@ -143,7 +175,7 @@ godot --headless --path demo -- --smoke
 godot --headless --path demo --script benchmark.gd
 ```
 
-On Windows run ./test-windows.ps1 -Backend flecs (or dense) instead of test.sh. Either runner requires the final success marker as well as a clean error log. tests/core.cpp covers 30,000 seeded structural operations and the numerical controls. demo/parity.gd runs both fixtures through the extension using 10,000 movers and 600 explicit steps per fixture. Expect 93,750 and 9fc5bab7. The native forced-FMA control should give 772edead. The test is deliberately independent of wall-clock FPS. The benchmark reports 200 timed steps after 20 warm-ups. It compares script and native paths only. It does not qualify the raw Flecs performance gate.
+On Windows run ./test-windows.ps1 -Backend flecs (or dense) instead of test.sh. Either runner requires the final success marker as well as a clean error log. tests/core.cpp covers 30,000 seeded structural operations, the numerical controls and the native kernel registry, binding checks and a project-style kernel, without Godot. demo/parity.gd runs both fixtures through the extension using 10,000 movers and 600 explicit steps per fixture. Expect 93,750 and 9fc5bab7. The native forced-FMA control should give 772edead. The test is deliberately independent of wall-clock FPS. The benchmark reports 200 timed steps after 20 warm-ups. It compares script and native paths only. It does not qualify the raw Flecs performance gate.
 
 ## Browser build and release checks
 
@@ -157,6 +189,6 @@ Every push to main that passes CI publishes the web exports to GitHub Pages: the
 
 ## Scope and release status
 
-Both backends passed 58 checks each on Linux x86-64 and on Windows x64 (MSVC). The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, a native package registry, spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
+Both backends passed all 69 Godot checks on Windows x64 (MSVC). Linux x86-64 passed the earlier 58-check suite locally and runs the current suite in CI. The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
 
 See VALIDATION.txt for recorded local results. The included header carries its own license. External dependencies retain their upstream licenses.

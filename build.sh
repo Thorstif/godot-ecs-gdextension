@@ -5,7 +5,7 @@ mode=${1:-linux}
 backend=${2:-flecs}
 mkdir -p build demo/addons/sim_ecs/bin
 dest=demo/addons/sim_ecs/bin/sim_ecs
-flags=(-O3 -fno-fast-math -ffp-contract=off -fPIC -fvisibility=hidden)
+flags=(-O3 -fno-fast-math -ffp-contract=off -fPIC -fvisibility=hidden -Isrc)
 cc=${CC:-gcc}
 cxx=${CXX:-g++}
 link=(-shared)
@@ -29,7 +29,10 @@ case "$backend" in
  dense) ;;
  *) exit 1;;
 esac
-"$cxx" -std=c++17 -Wall -Wextra -fno-exceptions "${flags[@]}" "${link[@]}" src/extension.cpp "${objects[@]}" -o "$dest.$ext"
+# The bridge, built-in kernels and any project kernels under systems/.
+shopt -s nullglob
+sources=(src/*.cpp systems/*.cpp)
+"$cxx" -std=c++17 -Wall -Wextra -fno-exceptions "${flags[@]}" "${link[@]}" "${sources[@]}" "${objects[@]}" -o "$dest.$ext"
 python3 prepare.py demo
 echo "Built $mode ($backend)"
 hash=$(python3 -c 'import hashlib,pathlib,sys;print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:10])' "$dest.$ext")

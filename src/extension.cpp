@@ -1,6 +1,7 @@
 #include "../gdextension_interface.h"
-#include "world.hpp"
+#include "native.hpp"
 #include <cmath>
+#include <cstdio>
 #include <limits>
 
 // Small private ABI. The public, named methods live in ecs_world.gd.
@@ -20,6 +21,8 @@ using namespace sim;
  X(object_set_instance,ObjectSetInstance) \
  X(string_name_new_with_utf8_chars,StringNameNewWithUtf8Chars) \
  X(string_new_with_utf8_chars,StringNewWithUtf8Chars) \
+ X(string_to_utf8_chars,StringToUtf8Chars) \
+ X(print_error,PrintError) \
  X(variant_get_ptr_destructor,VariantGetPtrDestructor) \
  X(get_variant_from_type_constructor,GetVariantFromTypeConstructor) \
  X(get_variant_to_type_constructor,GetVariantToTypeConstructor) \
@@ -83,7 +86,26 @@ const void *first_const(int kind,void *p){
     }
 }
 bool field_index(int64_t i){return i>=0 && i<MAX_FIELDS;}
-// Opcodes: define, spawn, erase, mask, change, count, read, write, put, integrate, backend.
+// Copies a String argument into buf as UTF-8. False if not a String or too long.
+template<size_t N> bool read_name(C v,char (&buf)[N]){
+    if(variant_get_type(v)!=T(STRING)) return false;
+    Storage text;
+    get_variant_to_type_constructor(T(STRING))(&text,const_cast<V>(v));
+    auto n=string_to_utf8_chars(&text,buf,N-1);
+    variant_get_ptr_destructor(T(STRING))(&text);
+    if(n<0 || n>=int64_t(N)) return false;
+    buf[n]=0;
+    return true;
+}
+double real(C p){
+    double x;
+    get_variant_to_type_constructor(T(FLOAT))(&x,const_cast<V>(p));
+    return x;
+}
+// Opcodes: 0 define, 1 spawn, 2 erase, 3 mask, 4 change, 5 count, 6 read, 7 write,
+// 8 put, 9 retired, 10 backend, 11 populate, 12 transforms, 13 retired, 14 remaining,
+// 15 kernel id by name, 16 term count, 17 term kind|write<<8, 18 param count,
+// 19 run kernel, 20 kernel slot count, 21 kernel name, 22 registration problem by name.
 void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExtensionCallError *error){
     auto &world=*static_cast<World*>(instance);
     *error={};
@@ -93,10 +115,13 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     };
     if(argc<1 || variant_get_type(args[0])!=T(INT)) return reply(-1);
     auto op=integer(args[0]);
-    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1};
-    if(op<0 || op>14 || argc!=counts[op]) return reply(-1);
-    int64_t a[6]{};
-    for(int j=1;j<argc-((op>=6 && op<=9) || op==12 || op==13 ?1:0);++j){
+    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,7,1,2,2};
+    constexpr int ops=int(sizeof(counts)/sizeof(counts[0]));
+    if(op<0 || op>=ops || argc!=counts[op]) return reply(-1);
+    // Trailing non-integer arguments: packed arrays, floats or a String.
+    const int trailing=(op>=6 && op<=9) || op==12 || op==13 || op==15 || op==22 ? 1 : op==19 ? 2 : 0;
+    int64_t a[8]{};
+    for(int j=1;j<argc-trailing;++j){
         if(variant_get_type(args[j])!=T(INT)) return reply(-1);
         a[j]=integer(args[j]);
     }
@@ -113,12 +138,57 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             for(int64_t i=0;i<a[2];++i) world.spawn(a[1]);
             return reply(1);
         }
-        case 13:
-        case 9: {
-            if(variant_get_type(args[5])!=T(FLOAT) || !field_index(a[1]) || !field_index(a[2])) return reply(0);
-            double dt;
-            get_variant_to_type_constructor(T(FLOAT))(&dt,const_cast<V>(args[5]));
-            return reply(std::isfinite(float(dt)) && world.integrate(int(a[1]),int(a[2]),float(dt),a[3],a[4],op==13));
+        case 9:
+        case 13: return reply(-1); // Retired: movement and orbit are registered kernels now.
+        case 15: {
+            char name[128];
+            return reply(read_name(args[1],name) ? Registry::get().find(name) : -1);
+        }
+        case 22: {
+            char name[128];
+            return reply(read_name(args[1],name) ? Registry::get().problem_of(name) : -1);
+        }
+        case 16: {
+            auto k=Registry::get().at(a[1]);
+            return reply(k ? k->term_count : -1);
+        }
+        case 17: {
+            auto k=Registry::get().at(a[1]);
+            if(!k || a[2]<0 || a[2]>=k->term_count) return reply(-1);
+            return reply(k->terms[a[2]].kind | (k->terms[a[2]].write ? 256 : 0));
+        }
+        case 18: {
+            auto k=Registry::get().at(a[1]);
+            return reply(k ? k->param_count : -1);
+        }
+        case 19: {
+            // id, required, excluded, encoded fields, dt, PackedFloat32Array params
+            int fields[MAX_TERMS];
+            int n=decode_fields(a[4],fields);
+            if(n<0 || variant_get_type(args[5])!=T(FLOAT) || variant_get_type(args[6])!=T(PACKED_FLOAT32_ARRAY))
+                return reply(0);
+            float dt=float(real(args[5]));
+            auto count=length(args[6]);
+            if(!std::isfinite(dt) || count<0 || count>MAX_PARAMS) return reply(0);
+            Storage values;
+            get_variant_to_type_constructor(T(PACKED_FLOAT32_ARRAY))(&values,const_cast<V>(args[6]));
+            Params params;
+            params.count=size_t(count);
+            params.data=count ? static_cast<const float*>(first_const(F32,&values)) : nullptr;
+            bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params);
+            variant_get_ptr_destructor(T(PACKED_FLOAT32_ARRAY))(&values);
+            return reply(ok);
+        }
+        case 20: return reply(Registry::get().size());
+        case 21: {
+            auto k=Registry::get().at(a[1]);
+            if(!k) return reply(-1);
+            Storage text;
+            string_new_with_utf8_chars(&text,k->name);
+            variant_destroy(out);
+            get_variant_from_type_constructor(T(STRING))(out,&text);
+            variant_get_ptr_destructor(T(STRING))(&text);
+            return;
         }
         case 10:
 #ifdef SIM_FLECS
@@ -166,8 +236,24 @@ void *create(void*,GDExtensionBool notify){
     return obj;
 }
 void destroy(void*,void *p){delete static_cast<World*>(p);}
+// Kernels register from static constructors. Surface anything that went wrong
+// there, including a registry left empty because constructors never ran.
+void report_kernels(){
+    auto &r=Registry::get();
+    static const char *reasons[]={"","is registered more than once, so every definition is disabled",
+        "declares more than 64 parameters","does not fit in the registry (256 kernels)","has an empty name"};
+    for(int i=0;i<r.problems();++i){
+        char text[256];
+        std::snprintf(text,sizeof(text),"Sim ECS: native kernel '%s' %s.",
+            r.problem_name(i) ? r.problem_name(i) : "",reasons[r.problem(i)]);
+        print_error(text,"sim_ecs_init",__FILE__,__LINE__,false);
+    }
+    if(r.size()==0)
+        print_error("Sim ECS: no native kernels registered; static constructors did not run.","sim_ecs_init",__FILE__,__LINE__,false);
+}
 void init(void*,GDExtensionInitializationLevel level){
     if(level!=GDEXTENSION_INITIALIZATION_SCENE) return;
+    report_kernels();
     Name type("SimStorage"),parent("RefCounted"),method("op"),blank("");
     GDExtensionClassCreationInfo6 info{};
     info.is_exposed=true;
