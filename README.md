@@ -10,7 +10,7 @@ A working C++17 GDExtension with a typed GDScript facade, an engine-independent 
 
 On a clean scan in this Linux environment, Godot 4.7.2 aborted on exit when the native class and scripts were first discovered together. Seeding .godot/extension_list.cfg loads the extension before scanning. All build scripts seed it. If you delete .godot, run python3 prepare.py demo (python prepare.py demo on Windows) before launching. Close Godot before seeding the list.
 
-To use the addon elsewhere copy the entire demo/addons/sim_ecs folder into your project's addons folder. With the editor closed, run python3 prepare.py /path/to/your/project before the first import. Existing extension entries are retained. Do not rename it without updating the preload and manifest paths. Regenerate build.txt after switching targets.
+To use the extension in another project, see [Use Sim ECS in your own project](#use-sim-ecs-in-your-own-project).
 
 ## Build from source
 
@@ -41,6 +41,50 @@ Install Visual Studio 2019, 2022 or 18 (or the Build Tools) with the **Desktop d
 ```
 
 test-windows.ps1 is the Windows equivalent of test.sh. It builds the DLL, compiles and runs tests/core.cpp with the same flags, then runs the import, test.gd, the demo smoke run and the benchmark, failing on any Godot error line. It uses -Godot, else $env:GODOT, else godot.exe on PATH. The Windows GUI build of Godot detaches from the console, so run it by hand with the _console.exe build, or rely on the script, which redirects its output. MSVC uses /fp:strict, which disables FMA contraction like -ffp-contract=off, and /Brepro, so build.txt only changes when the code does. The MinGW cross-compile in CI (bash build.sh windows) is a compile check only.
+
+## Use Sim ECS in your own project
+
+The addon is a GDExtension plus two GDScript classes. It needs the standard single-precision Godot 4.7.2 and a library built for every platform you run or export on.
+
+1. **Build the libraries.** bin/ is not tracked in git, so a fresh clone has none. Build for your editor's host and each export target, as described in [Build from source](#build-from-source). On Windows run ./build-windows.ps1, which writes demo/addons/sim_ecs/bin/sim_ecs.dll. Web exports need bash web.sh flecs on Linux for sim_ecs.wasm.
+2. **Copy the folder.** Copy the whole demo/addons/sim_ecs folder to addons/sim_ecs in your project, and keep that exact path: sim_ecs.gdextension and the preload in ecs_world.gd both refer to res://addons/sim_ecs/. From bin/ you only need the libraries for your platforms (.dll for Windows, .so for Linux, .dylib for macOS, .wasm for web). build.txt and web-build.txt are build labels used by the demo and are optional. Keep FLECS-LICENSE.txt when you distribute a Flecs build.
+3. **Register the extension before the first import.** With the Godot editor closed, run prepare.py against your project folder (the one containing project.godot):
+
+   ```bash
+   python3 prepare.py /path/to/your/project      # Linux and macOS
+   python prepare.py C:\path\to\your\project      # Windows
+   ```
+
+   It adds res://addons/sim_ecs/sim_ecs.gdextension to .godot/extension_list.cfg and keeps any entries already there. Run it again if you delete the .godot folder.
+4. **Open the project.** Let the first scan finish. EcsWorld and EcsBatch are then global classes. There is nothing to enable under Project Settings > Plugins, because this is a GDExtension, not an editor plugin.
+5. **Drive a world from a scene.** Create a world per simulation, set it up before freeze(), step it from _physics_process and close it on teardown:
+
+   ```gdscript
+   extends Node
+   var world := EcsWorld.new()
+
+   func _ready() -> void:
+       world.define_value(&"p", EcsWorld.VEC2_F32)
+       world.define_value(&"v", EcsWorld.VEC2_F32)
+       world.add_movement(&"move", &"p", &"v")
+       if world.freeze() != OK:
+           push_error(world.last_error())
+       world.spawn({&"p": Vector2.ZERO, &"v": Vector2.RIGHT})
+
+   func _physics_process(dt: float) -> void:
+       if world.step(dt) != OK:
+           set_physics_process(false)
+           push_error(world.last_error())
+
+   func _exit_tree() -> void:
+       world.close()
+   ```
+
+   For rendering, pass world.transforms(&"p") to a MultiMesh buffer. demo/main.gd shows the 2D and 3D versions.
+
+**Updating the library.** Close the editor and any running game before replacing a binary. Godot keeps it loaded, and on Windows the file is locked. Copy the new library into addons/sim_ecs/bin/ and reopen the project.
+
+**Web exports.** Use the Compatibility renderer. In the Web export preset set variant/extensions_support=true and variant/thread_support=false. Enable textures/vram_compression/import_etc2_astc in Project Settings, otherwise the editor can reject the preset without naming the missing setting. Install the matching 4.7.2 export templates and serve the export over HTTPS with application/wasm. demo/export_presets.cfg and demo/project.godot are working references, and [Browser build and release checks](#browser-build-and-release-checks) covers testing.
 
 ## A minimal native movement example
 
