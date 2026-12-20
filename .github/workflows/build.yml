@@ -35,7 +35,7 @@ jobs:
           CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix bash build.sh windows ${{ matrix.backend }}
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-${{ matrix.backend }}
+          name: windows-mingw-${{ matrix.backend }}
           path: demo/
           include-hidden-files: true
       - name: Install Emscripten and web templates
@@ -60,3 +60,35 @@ jobs:
           python3 -m pip install playwright
           python3 -m playwright install --with-deps chromium
           python3 tests/browser.py
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [dense, flecs]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify vendored Flecs
+        run: |
+          Get-Content third_party/flecs/SHA256SUMS | ForEach-Object {
+            $hash, $path = $_ -split '\s+', 2
+            if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $path" }
+          }
+      - name: Install stock editor
+        run: |
+          Invoke-WebRequest -Uri https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_win64.exe.zip -OutFile editor.zip
+          Expand-Archive editor.zip -DestinationPath "$env:RUNNER_TEMP/godot"
+          $exe = Get-ChildItem "$env:RUNNER_TEMP/godot" -Recurse -Filter 'Godot_v4.7.2-stable_win64.exe' | Select-Object -First 1
+          "GODOT=$($exe.FullName)" >> $env:GITHUB_ENV
+      - name: MSVC build, native and Godot tests
+        run: ./test-windows.ps1 -Backend ${{ matrix.backend }} -TimeoutSeconds 300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-msvc-${{ matrix.backend }}
+          path: |
+            demo/addons/sim_ecs/
+            build/*.log

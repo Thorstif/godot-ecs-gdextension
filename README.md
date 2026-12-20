@@ -4,11 +4,11 @@ A working C++17 GDExtension with a typed GDScript facade, an engine-independent 
 
 ## Run the example
 
-1. Unzip the project. The archive includes Flecs binaries for Linux x86-64 and single-threaded web exports. Keep the hidden demo/.godot/extension_list.cfg file. On other hosts build the matching library first. Close the editor before changing binaries.
+1. Build the library for your host first: `bash build.sh linux`, `./build-windows.ps1` on Windows (see below) or `bash build.sh macos`. The build scripts seed the hidden demo/.godot/extension_list.cfg file. Close the editor before changing binaries.
 2. Import **demo/project.godot** through the Godot project manager. Let the initial scan finish before running. Press F5.
 3. Use View 3D, Count +, Pause and Run tests. Both views simulate the same three groups with an origin-centered unit spring. Count cycles through 1k, 10k and 50k. The upper timing covers the world step only. The bottom result checks simulation, not rendering.
 
-On a clean scan in this Linux environment, Godot 4.7.2 aborted on exit when the native class and scripts were first discovered together. The archive seeds only .godot/extension_list.cfg to load the extension before scanning. Both build scripts also seed it. If you delete .godot or clone the source, run python3 prepare.py demo before launching. Close Godot before seeding the list.
+On a clean scan in this Linux environment, Godot 4.7.2 aborted on exit when the native class and scripts were first discovered together. Seeding .godot/extension_list.cfg loads the extension before scanning. All build scripts seed it. If you delete .godot, run python3 prepare.py demo (python prepare.py demo on Windows) before launching. Close Godot before seeding the list.
 
 To use the addon elsewhere copy the entire demo/addons/sim_ecs folder into your project's addons folder. With the editor closed, run python3 prepare.py /path/to/your/project before the first import. Existing extension entries are retained. Do not rename it without updating the preload and manifest paths. Regenerate build.txt after switching targets.
 
@@ -19,7 +19,7 @@ Either Linux backend needs no downloads beyond a C++17 toolchain and Python 3 fo
 | Target | From the extracted root | Verification here |
 |---|---|---|
 | Linux x86-64 | bash build.sh linux | Built and tested with GCC 14.2 |
-| Windows x64 | ./build-windows.ps1 in VS 2022 x64 Developer PowerShell | Build recipe only |
+| Windows x64 | ./build-windows.ps1 from any PowerShell | Built and tested with MSVC 14.51 (VS 18), Windows 11 |
 | macOS host arch | bash build.sh macos | Build recipe only, signing left to distributor |
 | Web from Linux | bash web.sh flecs | Passed desktop Chromium 151, both isolation modes |
 
@@ -27,10 +27,20 @@ Either Linux backend needs no downloads beyond a C++17 toolchain and Python 3 fo
 
 ```bash
 bash test.sh flecs
-# Or on Windows, run ./build-windows.ps1 -Backend flecs
 ```
 
 The Flecs backend creates a private world, registers numeric fields and tags, caches one token query and filters matching tables by signature. It does not route through the Flecs pipeline. The included dense backend uses one table per signature and swap removal. Both implement World in src/world.hpp and use the same bridge. Do not compare their row orders or persist tokens across runs.
+
+### Windows
+
+Install Visual Studio 2019, 2022 or 18 (or the Build Tools) with the **Desktop development with C++** workload. No Developer PowerShell is needed: if cl.exe is not on PATH, the script finds the newest installation with vswhere and imports its x64 environment. Close the Godot editor first, since it locks the DLL.
+
+```powershell
+./build-windows.ps1 -Backend flecs
+./test-windows.ps1 -Backend flecs -Godot "C:\path\to\Godot_v4.7.2-stable_win64.exe"
+```
+
+test-windows.ps1 is the Windows equivalent of test.sh. It builds the DLL, compiles and runs tests/core.cpp with the same flags, then runs the import, test.gd, the demo smoke run and the benchmark, failing on any Godot error line. It uses -Godot, else $env:GODOT, else godot.exe on PATH. The Windows GUI build of Godot detaches from the console, so run it by hand with the _console.exe build, or rely on the script, which redirects its output. MSVC uses /fp:strict, which disables FMA contraction like -ffp-contract=off, and /Brepro, so build.txt only changes when the code does. The MinGW cross-compile in CI (bash build.sh windows) is a compile check only.
 
 ## A minimal native movement example
 
@@ -89,7 +99,7 @@ godot --headless --path demo -- --smoke
 godot --headless --path demo --script benchmark.gd
 ```
 
-The runner requires the final success marker as well as a clean error log. tests/core.cpp covers 30,000 seeded structural operations and the numerical controls. demo/parity.gd runs both fixtures through the extension using 10,000 movers and 600 explicit steps per fixture. Expect 93,750 and 9fc5bab7. The native forced-FMA control should give 772edead. The test is deliberately independent of wall-clock FPS. The benchmark reports 200 timed steps after 20 warm-ups. It compares script and native paths only. It does not qualify the raw Flecs performance gate.
+On Windows run ./test-windows.ps1 -Backend flecs (or dense) instead of test.sh. Either runner requires the final success marker as well as a clean error log. tests/core.cpp covers 30,000 seeded structural operations and the numerical controls. demo/parity.gd runs both fixtures through the extension using 10,000 movers and 600 explicit steps per fixture. Expect 93,750 and 9fc5bab7. The native forced-FMA control should give 772edead. The test is deliberately independent of wall-clock FPS. The benchmark reports 200 timed steps after 20 warm-ups. It compares script and native paths only. It does not qualify the raw Flecs performance gate.
 
 ## Browser build and release checks
 
@@ -99,6 +109,6 @@ Publish the complete web output over HTTPS with application/wasm. Use the Compat
 
 ## Scope and release status
 
-Both backends passed 58 checks each on Linux x86-64. The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. Physical phones, Windows, macOS and hosted embeds still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, a native package registry, spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
+Both backends passed 58 checks each on Linux x86-64 and on Windows x64 (MSVC). The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. Physical phones, macOS and hosted embeds still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, a native package registry, spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
 
 See VALIDATION.txt for recorded local results. The included header carries its own license. External dependencies retain their upstream licenses.

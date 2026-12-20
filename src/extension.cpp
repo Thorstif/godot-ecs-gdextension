@@ -82,6 +82,7 @@ const void *first_const(int kind,void *p){
         default: return nullptr;
     }
 }
+bool field_index(int64_t i){return i>=0 && i<MAX_FIELDS;}
 // Opcodes: define, spawn, erase, mask, change, count, read, write, put, integrate, backend.
 void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExtensionCallError *error){
     auto &world=*static_cast<World*>(instance);
@@ -100,7 +101,7 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
         a[j]=integer(args[j]);
     }
     switch(op){
-        case 0: return reply(a[1]>=0 && a[1]<KINDS?world.define(a[1]):-1);
+        case 0: return reply(a[1]>=0 && a[1]<KINDS?world.define(int(a[1])):-1);
         case 1: return reply(world.spawn(a[1]));
         case 2: return reply(world.erase(a[1]));
         case 3: return reply(world.mask(a[1]));
@@ -114,10 +115,10 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
         }
         case 13:
         case 9: {
-            if(variant_get_type(args[5])!=T(FLOAT)) return reply(0);
+            if(variant_get_type(args[5])!=T(FLOAT) || !field_index(a[1]) || !field_index(a[2])) return reply(0);
             double dt;
             get_variant_to_type_constructor(T(FLOAT))(&dt,const_cast<V>(args[5]));
-            return reply(std::isfinite(float(dt)) && world.integrate(a[1],a[2],float(dt),a[3],a[4],op==13));
+            return reply(std::isfinite(float(dt)) && world.integrate(int(a[1]),int(a[2]),float(dt),a[3],a[4],op==13));
         }
         case 10:
 #ifdef SIM_FLECS
@@ -126,7 +127,11 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             return reply(0);
 #endif
     }
-    int field=op==8?a[2]:a[3];
+    const int64_t raw_field=op==8?a[2]:a[3];
+    // -1 selects entity tokens. Reject anything else outside the field range
+    // before narrowing, so 2^32 cannot alias field 0.
+    if(raw_field!=-1 && !field_index(raw_field)) return reply(0);
+    int field=int(raw_field);
     int kind=field==-1?I64:world.kind(field);
     if(op==12) kind=F32;
     C value=args[argc-1];

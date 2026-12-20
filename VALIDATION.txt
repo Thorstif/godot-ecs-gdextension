@@ -39,3 +39,20 @@ Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
 Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
 PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=true
 Passing isolation modes [False, True]
+
+Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1
+Native PASS: 2 x 600 steps, FMA control, 30000 structural operations
+Storage: dense
+PASS  93,750  /  9fc5bab7
+RESULT 58 checks, 0 failures
+PASS  93,750  /  9fc5bab7    9333532e24/windows    dense    coi=n/a
+DEMO OK
+dense native 10k Vector2, step only: p50 39 us  p95 40 us  callbacks 0
+dense script 10k Vector2, step only: p50 584 us  p95 639 us  callbacks 20
+Storage: flecs
+PASS  93,750  /  9fc5bab7
+RESULT 58 checks, 0 failures
+PASS  93,750  /  9fc5bab7    f09a35e308/windows    flecs    coi=n/a
+DEMO OK
+flecs native 10k Vector2, step only: p50 39 us  p95 40 us  callbacks 0
+flecs script 10k Vector2, step only: p50 580 us  p95 869 us  callbacks 20

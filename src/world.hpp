@@ -134,7 +134,7 @@ public:
         if(types==MAX_FIELDS || kind<0 || kind>=KINDS) return -1;
         kinds[types]=kind;
 #ifdef SIM_FLECS
-        fields[types]=kind==TAG ? ecs_new(ecs) : component(width[kind],kind==I64?alignof(Id):4);
+        fields[types]=kind==TAG ? ecs_new(ecs) : component(int(width[kind]),kind==I64?int(alignof(Id)):4);
 #endif
         return types++;
     }
@@ -149,7 +149,7 @@ public:
     Id spawn(Mask m) {
         if(!valid(m) || !remaining()) return 0;
         uint32_t i;
-        if(free_slots.empty()) {i=slots.size(); slots.emplace_back();}
+        if(free_slots.empty()) {i=uint32_t(slots.size()); slots.emplace_back();}
         else {i=free_slots.back(); free_slots.pop_back();}
         Id id=encode(i);
         move(id,m);
