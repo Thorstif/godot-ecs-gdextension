@@ -42,10 +42,11 @@ template<class T> struct Write { using type = T; static constexpr bool write = t
 constexpr int MAX_TERMS = 8;
 constexpr int MAX_KERNELS = 256;
 constexpr int MAX_PARAMS = 64;
-constexpr int MAX_PROBLEMS = 32;
+constexpr int MAX_PROBLEMS = MAX_KERNELS;
+constexpr size_t MAX_NAME = 127; // UTF-8 bytes; the bridge looks names up in a 128-byte buffer.
 
 // Why a registration failed. A duplicate name disables every kernel with that name.
-enum Problem { NO_PROBLEM, DUPLICATE_NAME, BAD_PARAMS, REGISTRY_FULL, EMPTY_NAME };
+enum Problem { NO_PROBLEM, DUPLICATE_NAME, BAD_PARAMS, REGISTRY_FULL, EMPTY_NAME, LONG_NAME };
 
 struct Term { int kind; bool write; };
 
@@ -121,7 +122,10 @@ class Registry {
     void note(const char *name, Problem problem) {
         ++rejected_;
         for (int i = 0; i < issue_count_; ++i)
-            if (issues_[i].name && name && std::strcmp(issues_[i].name, name) == 0) return;
+            if (issues_[i].name && name && std::strcmp(issues_[i].name, name) == 0) {
+                if (problem == DUPLICATE_NAME) issues_[i].problem = problem;
+                return;
+            }
         if (issue_count_ < MAX_PROBLEMS) issues_[issue_count_++] = Issue{name, problem};
     }
 public:
@@ -131,9 +135,12 @@ public:
     }
     int add(const Kernel &k) {
         if (!k.name || !*k.name) { note(nullptr, EMPTY_NAME); return -1; }
+        if (std::strlen(k.name) > MAX_NAME) { note(k.name, LONG_NAME); return -1; }
+        // A name clashes with any earlier registration, accepted or not, so the
+        // outcome does not depend on which file's constructors run first.
         int existing = index_of(k.name);
-        if (existing >= 0) {
-            items_[existing].enabled = false;
+        if (existing >= 0 || problem_of(k.name) != NO_PROBLEM) {
+            if (existing >= 0) items_[existing].enabled = false;
             note(k.name, DUPLICATE_NAME);
             return -1;
         }

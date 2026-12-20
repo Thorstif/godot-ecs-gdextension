@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <chrono>
 #include <initializer_list>
+#include <string>
 #include <vector>
 using namespace sim;
 static uint32_t bits(float x){uint32_t u;std::memcpy(&u,&x,4);return u;}
@@ -125,6 +126,19 @@ static void natives(){
     assert(r.find("test_dup")==-1 && r.at(first.id)==nullptr && r.find("test_greedy")==-1);
     assert(r.problem_of("test_dup")==DUPLICATE_NAME && r.problem_of("test_greedy")==BAD_PARAMS);
     assert(r.problems()==2 && r.problem_of("move_f32")==NO_PROBLEM && r.find("move_f32")>=0);
+    // A rejected registration still claims its name, in either order.
+    Registrar bad_first{"test_order_a",[](Rows<Write<float>> rows,float,Params){(void)rows;},MAX_PARAMS+1};
+    Registrar good_second{"test_order_a",[](Rows<Write<float>> rows,float,Params){(void)rows;}};
+    Registrar good_first{"test_order_b",[](Rows<Write<float>> rows,float,Params){(void)rows;}};
+    Registrar bad_second{"test_order_b",[](Rows<Write<float>> rows,float,Params){(void)rows;},MAX_PARAMS+1};
+    assert(good_second.id==-1 && r.find("test_order_a")==-1 && r.problem_of("test_order_a")==DUPLICATE_NAME);
+    assert(good_first.id>=0 && r.find("test_order_b")==-1 && r.problem_of("test_order_b")==DUPLICATE_NAME);
+    // Names longer than the bridge's lookup buffer are refused at registration.
+    static const std::string at_limit(MAX_NAME,'k'), over_limit(MAX_NAME+1,'k');
+    Registrar fits{at_limit.c_str(),[](Rows<Write<float>> rows,float,Params){(void)rows;}};
+    Registrar too_long{over_limit.c_str(),[](Rows<Write<float>> rows,float,Params){(void)rows;}};
+    assert(fits.id>=0 && r.find(at_limit.c_str())==fits.id);
+    assert(too_long.id==-1 && r.problem_of(over_limit.c_str())==LONG_NAME);
     World scratch;
     int x=scratch.define(F32);
     scratch.spawn(bit(x));

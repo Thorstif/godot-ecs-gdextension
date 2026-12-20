@@ -4,3 +4,4 @@ demo/addons/sim_ecs/bin/
 demo/addons/sim_ecs/build.txt
 extension_api.json
 __pycache__/
+demo/addons/sim_ecs/web-build.txt

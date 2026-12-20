@@ -1,5 +1,11 @@
-"""Exercise the exported game with and without isolation on loopback."""
+"""Exercise the exported game with and without isolation on loopback.
+
+Usage: python3 tests/browser.py <backend>. Passes only when the page reports
+both parity fixtures for that backend and the build in web-build.txt, without
+uncaught page errors.
+"""
 import os
+import sys
 import functools
 import http.server
 import pathlib
@@ -13,9 +19,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         super().end_headers()
 
-root = pathlib.Path(__file__).resolve().parents[1] / "build" / "web"
+repo = pathlib.Path(__file__).resolve().parents[1]
+root = repo / "build" / "web"
 if not (root / "index.html").exists():
     raise SystemExit("Run web.sh first")
+if len(sys.argv) != 2 or sys.argv[1] not in ("dense", "flecs"):
+    raise SystemExit("Usage: browser.py dense|flecs")
+backend = sys.argv[1]
+build = (repo / "demo" / "addons" / "sim_ecs" / "web-build.txt").read_text().strip()
+
+def matches(text, iso):
+    return ("PASS" in text and "9fc5bab7" in text and build in text
+            and f"    {backend}    " in text and "coi=" + str(iso).lower() in text)
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM"),args=["--enable-unsafe-swiftshader"])
     passed = []
@@ -25,13 +40,15 @@ with sync_playwright() as playwright:
             server.isolate = iso
             threading.Thread(target=server.serve_forever,daemon=True).start()
             page = browser.new_page()
+            errors = []
             page.on("console",lambda msg: print(msg.text))
-            page.on("pageerror",lambda error: print(error))
+            page.on("pageerror",lambda error: (print(error), errors.append(str(error))))
             try:
                 with page.expect_console_message(
-                        predicate=lambda m: "9fc5bab7" in m.text and "PASS" in m.text
-                          and "coi="+str(iso).lower() in m.text,timeout=60000):
+                        predicate=lambda m: matches(m.text, iso),timeout=60000):
                     page.goto(f"http://127.0.0.1:{server.server_port}/index.html")
+                if errors:
+                    raise RuntimeError(f"{len(errors)} uncaught page error(s)")
                 passed.append(iso)
             except Exception as exc:
                 print(f"isolation={iso} failed: {exc}")

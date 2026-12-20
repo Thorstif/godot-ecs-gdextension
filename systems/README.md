@@ -37,6 +37,6 @@ Rules:
 - `col<I>()` returns `T*` for write terms and `const T*` for read terms, valid only during the call. `rows.ids()` gives the entity tokens of the same rows.
 - The kernel runs once per nonempty matching table. Optional `required` and `excluded` filters narrow the match, like any system.
 - No Godot calls, no allocation per row and no retained pointers. Structural changes (spawn, destroy, add, remove) are not available in kernels.
-- Kernel names are global to the library. If two kernels share a name, every definition with that name is disabled, since which one registers first depends on link order. The extension prints an error naming the kernel when it loads, and add_native_system reports it. `EcsWorld.native_systems()` lists the kernels that are available.
+- Kernel names are global to the library and at most 127 UTF-8 bytes. If two kernels share a name (including one rejected for another reason), every definition with that name is disabled, since which one registers first depends on link order. The extension prints an error naming the kernel when it loads, and add_native_system reports it. `EcsWorld.native_systems()` lists the kernels that are available.
 - Keep the arithmetic simple and explicit if results must match across platforms. Builds use `-ffp-contract=off` or `/fp:strict`. Avoid `std::fma`, `-ffast-math` and transcendental functions in kernels that feed parity checks.
 - In a template kernel, write `rows.template col<0>()`. See `src/builtin_systems.cpp`.

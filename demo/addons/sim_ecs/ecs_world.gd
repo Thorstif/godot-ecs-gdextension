@@ -24,7 +24,8 @@ var _pending := []
 var _events := []
 var _outbox := []
 var _resolved := {}
-var _next_ticket := -1
+# Shared by all worlds so a ticket never resolves in a world that did not issue it.
+static var _next_ticket := -1
 var _frozen := false
 var _busy := false
 var _fault := false
@@ -75,6 +76,14 @@ func _mask(keys: Array) -> int:
 			return -1
 		mask |= 1 << _fields[key]
 	return mask
+
+# Records the first undefined name, so a query typo is not mistaken for an empty result.
+func _unknown(keys: Array) -> bool:
+	for key in keys:
+		if not _fields.has(key):
+			_fail("Unknown component: %s" % key)
+			return true
+	return false
 
 func _array(kind: int, n: int) -> Variant:
 	var result: Variant
@@ -156,7 +165,7 @@ func populate(keys: Array, n: int) -> Error:
 func transforms(key: StringName, required: Array = [], excluded: Array = []) -> PackedFloat32Array:
 	var m := _mask(required + [key])
 	var ex := _mask(excluded)
-	if not _db or m < 0 or ex < 0 or _kinds[key] not in [VEC2_F32, VEC3_F32]:
+	if not _db or _unknown(required + excluded + [key]) or _kinds[key] not in [VEC2_F32, VEC3_F32]:
 		return PackedFloat32Array()
 	var lanes := 8 if _kinds[key] == VEC2_F32 else 12
 	return _db.op(Op.TRANSFORMS, m, ex, _fields[key], _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
@@ -208,7 +217,9 @@ func _commit() -> Error:
 	return OK
 
 func count(required: Array = [], excluded: Array = []) -> int:
-	return _db.op(Op.COUNT, _mask(required), _mask(excluded)) if _db else 0
+	if not _db or _unknown(required + excluded):
+		return 0
+	return _db.op(Op.COUNT, _mask(required), _mask(excluded))
 
 func _read(m: int, ex: int, field: int, kind: int) -> Variant:
 	return _db.op(Op.READ, m, ex, field, _array(kind, _db.op(Op.COUNT, m, ex)))
@@ -216,14 +227,14 @@ func _read(m: int, ex: int, field: int, kind: int) -> Variant:
 func entities(required: Array = [], excluded: Array = []) -> PackedInt64Array:
 	var m := _mask(required)
 	var ex := _mask(excluded)
-	if not _db or m < 0 or ex < 0:
+	if not _db or _unknown(required + excluded):
 		return PackedInt64Array()
 	return _read(m, ex, -1, I64)
 
 func column(key: StringName, required: Array = [], excluded: Array = []) -> Variant:
 	var m := _mask(required + [key])
 	var ex := _mask(excluded)
-	if not _db or m < 0 or ex < 0 or _kinds[key] == TAG:
+	if not _db or _unknown(required + excluded + [key]) or _kinds[key] == TAG:
 		return null
 	return _read(m, ex, _fields[key], _kinds[key])
 
@@ -264,6 +275,7 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 			1: return _fail("Native kernel %s is registered more than once and disabled" % kernel)
 			2: return _fail("Native kernel %s declares too many parameters" % kernel)
 			3: return _fail("Native kernel %s did not fit in the registry" % kernel)
+			5: return _fail("Native kernel name %s is longer than 127 bytes" % kernel)
 		return _fail("Unknown native kernel: " + String(kernel))
 	var terms: int = _db.op(Op.KERNEL_TERMS, id)
 	if columns.size() != terms:
@@ -377,14 +389,16 @@ func _script(sys: Dictionary, dt: float) -> Error:
 		var inputs := {}
 		for key in sys.cols:
 			inputs[key] = columns[key].slice(start, stop)
-		var batch := Batch.new(inputs, sys.writes, ids.slice(start, stop))
+		var batch := Batch.new(inputs, sys.writes, ids.slice(start, stop), staged)
 		callbacks += 1
 		var status: Variant = sys.callback.call(batch, dt) if sys.callback.is_valid() else null
 		var reason := batch._finish()
 		if _fault or not reason.is_empty() or not status is int or status != OK:
 			return _fail("Rows %d..%d: %s" % [start,stop,_error if _fault else (reason if reason else "Callback failed")])
-		for key in sys.writes:
-			staged[key].append_array(batch._outputs[key])
+	# Check every column before writing any, so a failure leaves the world untouched.
+	for key in sys.writes:
+		if staged[key].size() != n:
+			return _fail("Staged output length mismatch: " + String(key))
 	for key in sys.writes:
 		if not _db.op(Op.WRITE, sys.mask, sys.ex, _fields[key], staged[key]):
 			return _fail("Unexpected scatter failure")

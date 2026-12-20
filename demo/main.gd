@@ -19,6 +19,8 @@ var projection: Node3D
 var camera: Camera3D
 var runtime := 0.0
 var us := 0.0
+var tick := 0 # Physics steps taken; transforms only change on a step.
+var presented_tick := -1
 var ui: CanvasLayer
 
 func _ready() -> void:
@@ -171,6 +173,7 @@ func _rebuild() -> void:
 	_present()
 
 func _present() -> void:
+	presented_tick = tick
 	for group in 3:
 		layers[group].buffer = world.transforms("point",["group%d"%group])
 
@@ -181,6 +184,7 @@ func _physics_process(delta: float) -> void:
 	if world.step(delta) != OK:
 		push_error(world.last_error())
 		paused = true
+	tick += 1
 	us = lerpf(us, float(Time.get_ticks_usec()-start),0.1)
 	runtime += delta
 	if Engine.get_physics_frames()%15 == 0:
@@ -192,7 +196,8 @@ func _process(_delta: float) -> void:
 			projection.rotation.y = runtime * 0.22
 		else:
 			plane.rotation = runtime*0.07
-		_present()
+		if tick != presented_tick:
+			_present()
 
 func _smoke() -> void:
 	for mode in 2:

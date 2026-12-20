@@ -10,6 +10,8 @@ var ticket: int
 var calls := 0
 var fail_last := false
 var reached := false
+var tamper_mode := 0
+var tamper_calls := 0
 
 func check(value: bool, message: String) -> void:
 	checks += 1
@@ -60,6 +62,7 @@ func test_all():
 	check(w.add(a,"marker")==OK and w.count([],["marker"])==1,"migration")
 	check(w.transforms("5",["marker"])==PackedFloat32Array([1,0,0,1,0,1,0,2,0,0,1,3]),"3D transform")
 	check(w.write(b,"1",12)==OK and w.column("1",[],["marker"])[0]==12 and w.entities([],["marker"])[0]==b,"value then ID")
+	check(w.count(["nope"])==0 and w.last_error()=="Unknown component: nope" and w.column("1",[],["gone"])==null and w.last_error()=="Unknown component: gone","unknown query name")
 	check(w.remove(a,"2")==OK and w.write(a,"2",1)!=OK,"write absent")
 	check(w.destroy(b)==OK and not w.alive(b),"erase")
 	var c: int = w.spawn({"3":1.0})
@@ -135,6 +138,7 @@ func test_all():
 	check(w.set_column("point",PackedVector2Array())!=OK,"bulk type error")
 	w.close()
 	test_native_kernels()
+	test_batch_isolation()
 
 func test_native_kernels():
 	w = World.new()
@@ -167,3 +171,48 @@ func invalid_commands(batch,_dt):
 func reenter(batch,_dt):
 	w.step(0.5)
 	return batch.submit("x",PackedFloat32Array([1,2]))
+
+# Mode 0 clears a submitted array before returning. Mode 1 resizes ids() so two
+# batches of two submit one and three rows. Mode 2 spawns from a callback.
+func tamper(batch, _dt):
+	tamper_calls += 1
+	if tamper_mode == 2:
+		ticket = w.spawn({"x": 1.0})
+		return OK
+	var x := PackedFloat32Array([5, 6])
+	var y := PackedFloat32Array([7, 8])
+	if tamper_mode == 1:
+		var ids: PackedInt64Array = batch.ids()
+		ids.resize(1 if tamper_calls == 1 else 3)
+		x.resize(ids.size())
+		y.resize(ids.size())
+	if batch.submit("x", x) != OK or batch.submit("y", y) != OK:
+		return FAILED
+	if tamper_mode == 0:
+		y.clear()
+	return OK
+
+func tamper_world(mode: int, rows: int) -> Error:
+	tamper_mode = mode
+	tamper_calls = 0
+	w = World.new()
+	w.batch_size = 2
+	w.define_value("x", World.F32)
+	w.define_value("y", World.F32)
+	w.add_batch_system("tamper", [], [] if mode == 2 else ["x","y"], tamper)
+	w.freeze()
+	w.populate(["x","y"], rows)
+	return w.step(0.01)
+
+func test_batch_isolation():
+	var status := tamper_world(0, 2)
+	check(status == OK and w.column("x") == PackedFloat32Array([5,6]) and w.column("y") == PackedFloat32Array([7,8]),"submit copies output")
+	w.close()
+	status = tamper_world(1, 4)
+	check(status != OK and w.column("x").count(0.0) == 4 and w.column("y").count(0.0) == 4,"batch length ignores resized ids")
+	w.close()
+	check(tamper_world(2, 2) == OK and w.alive(w.resolve(ticket)),"ticket resolves in own world")
+	var previous := ticket
+	w.close()
+	check(tamper_world(2, 2) == OK and w.alive(w.resolve(ticket)) and ticket != previous and w.resolve(previous) == 0,"foreign ticket does not resolve")
+	w.close()

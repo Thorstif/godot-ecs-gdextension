@@ -134,18 +134,19 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
         case 5: return reply(world.count(a[1],a[2]));
         case 14: return reply(world.remaining());
         case 11: {
-            if(!world.valid(a[1]) || a[2]<0 || size_t(a[2])>world.remaining()) return reply(0);
-            for(int64_t i=0;i<a[2];++i) world.spawn(a[1]);
+            // Compare in 64 bits: size_t is 32 bits on wasm32 and would truncate the count.
+            if(!world.valid(a[1]) || a[2]<0 || uint64_t(a[2])>uint64_t(world.remaining())) return reply(0);
+            for(int64_t i=0;i<a[2];++i) if(world.spawn(a[1])<=0) return reply(0);
             return reply(1);
         }
         case 9:
         case 13: return reply(-1); // Retired: movement and orbit are registered kernels now.
         case 15: {
-            char name[128];
+            char name[MAX_NAME+1];
             return reply(read_name(args[1],name) ? Registry::get().find(name) : -1);
         }
         case 22: {
-            char name[128];
+            char name[MAX_NAME+1];
             return reply(read_name(args[1],name) ? Registry::get().problem_of(name) : -1);
         }
         case 16: {
@@ -241,7 +242,8 @@ void destroy(void*,void *p){delete static_cast<World*>(p);}
 void report_kernels(){
     auto &r=Registry::get();
     static const char *reasons[]={"","is registered more than once, so every definition is disabled",
-        "declares more than 64 parameters","does not fit in the registry (256 kernels)","has an empty name"};
+        "declares more than 64 parameters","does not fit in the registry (256 kernels)","has an empty name",
+        "is longer than 127 bytes"};
     for(int i=0;i<r.problems();++i){
         char text[256];
         std::snprintf(text,sizeof(text),"Sim ECS: native kernel '%s' %s.",

@@ -69,7 +69,7 @@ jobs:
         run: |
           python3 -m pip install playwright
           python3 -m playwright install --with-deps chromium
-          python3 tests/browser.py
+          python3 tests/browser.py ${{ matrix.backend }}
   windows:
     runs-on: windows-latest
     strategy:
