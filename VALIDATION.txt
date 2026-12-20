@@ -56,3 +56,14 @@ PASS  93,750  /  9fc5bab7    f09a35e308/windows    flecs    coi=n/a
 DEMO OK
 flecs native 10k Vector2, step only: p50 39 us  p95 40 us  callbacks 0
 flecs script 10k Vector2, step only: p50 580 us  p95 869 us  callbacks 20
+
+Physical iPhone | GitHub Pages, ordinary HTTPS (no COOP/COEP) | 2026-12-20
+Build 68b7ce469a/web_dlink_nothreads_release (flecs), commit 4699460
+Brave (WebKit): loads, runs the demo at 60 fps, ~600 us per step at 50k entities
+Safari: loads and runs fine
+Reported by the project owner. The bottom-line parity output, iPhone model and
+iOS/browser versions were not recorded. Isolated HTTPS (COOP/COEP) not tested.
+
+Android Chrome | not tested
+No Android device available. The project proceeds without the Android half of
+the M0 gate. Re-test when a device is available.
