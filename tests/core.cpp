@@ -29,6 +29,24 @@ static const Registrar tokens{"test_tokens",
         for (size_t i = 0; i < rows.size(); ++i) out[i] = rows.ids()[i];
     }};
 
+// Sums a column into a resource across every matching table.
+static const Registrar total{"test_total",
+    [](Rows<Read<float>> rows, float, Params, Res<Write<float>> sum) {
+        auto x = rows.col<0>();
+        for (size_t i = 0; i < rows.size(); ++i) sum.get<0>() = sum.get<0>() + x[i];
+    }};
+// Grids and resources together: counts other entities within a resource radius.
+static const Registrar crowd{"test_crowd",
+    [](Rows<Write<int32_t>, Read<Vec2>> rows, float, Params, Grids g, Res<Read<float>, Write<int64_t>> r) {
+        auto n = rows.col<0>();
+        auto p = rows.col<1>();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            n[i] = 0;
+            g[0].near(p[i], r.get<0>(), [&](const Neighbor &hit) { if (hit.id != rows.ids()[i]) ++n[i]; });
+            r.get<1>() += n[i];
+        }
+    }, 0, 1};
+
 static bool run(World &w, const char *kernel, std::initializer_list<int> fields, float dt,
                 Mask required = 0, Mask exclude = 0, std::vector<float> params = {}) {
     std::vector<int> f(fields);
@@ -408,7 +426,120 @@ static void separation(){
     }
 }
 
+static void resources(){
+    World w;
+    int x=w.define(F32), tag=w.define(TAG);
+    assert(w.define_resource(TAG)==-1 && w.define_resource(KINDS)==-1);
+    int sum=w.define_resource(F32), count=w.define_resource(I64), corner=w.define_resource(V2);
+    assert(sum==0 && count==1 && corner==2 && w.resource_kind(sum)==F32 && w.resource_kind(3)==-1 && !w.resource(3));
+    float zero;
+    std::memcpy(&zero,w.resource(sum),4);
+    assert(zero==0.0f);
+    for(int i=0;i<10;++i) {
+        Id id=w.spawn(bit(x)|(i%2 ? bit(tag) : 0)); // Two tables.
+        float v=float(i);
+        w.put(id,x,&v);
+    }
+    const int k=Registry::get().find("test_total");
+    assert(k>=0 && Registry::get().at(k)->resource_count==1 && Registry::get().at(k)->resources[0].write);
+    int fields[]={x};
+    int wrong[]={count}, missing[]={9}, ok[]={sum};
+    assert(!run_native(w,k,fields,1,0,0,0,Params{}));
+    assert(!run_native(w,k,fields,1,0,0,0,Params{},Grids{},wrong,1) && !run_native(w,k,fields,1,0,0,0,Params{},Grids{},missing,1));
+    assert(run_native(w,k,fields,1,0,0,0,Params{},Grids{},ok,1) && run_native(w,k,fields,1,0,0,0,Params{},Grids{},ok,1));
+    float got;
+    std::memcpy(&got,w.resource(sum),4);
+    assert(got==90.0f); // 45 per run, accumulated across tables and runs.
+    // 64 resources at most.
+    for(int i=3;i<MAX_RESOURCES;++i) assert(w.define_resource(I32)==i);
+    assert(w.define_resource(I32)==-1);
+
+    // Bounce keeps positions in the box and turns velocities inward.
+    World b;
+    int p=b.define(V2), v=b.define(V2);
+    int lo=b.define_resource(V2), hi=b.define_resource(V2);
+    const Vec2 low{0,0}, high{10,5};
+    std::memcpy(b.resource(lo),&low,8);
+    std::memcpy(b.resource(hi),&high,8);
+    const Vec2 starts[][2]={{{-2,3},{-1,1}},{{12,6},{1,1}},{{5,2},{1,-1}},{{-30,-30},{-1,-1}}};
+    std::vector<Id> ids;
+    for(auto &s : starts) {
+        Id id=b.spawn(bit(p)|bit(v));
+        b.put(id,p,&s[0]); b.put(id,v,&s[1]);
+        ids.push_back(id);
+    }
+    int pv[]={p,v}, box[]={lo,hi}, backwards[]={hi,hi};
+    const int bounce_id=Registry::get().find("bounce_vec2");
+    assert(!run_native(b,bounce_id,pv,2,0,0,0,Params{},Grids{},backwards,2));
+    assert(run_native(b,bounce_id,pv,2,0,0,0,Params{},Grids{},box,2));
+    const Vec2 want[][2]={{{2,3},{1,1}},{{8,4},{-1,-1}},{{5,2},{1,-1}},{{0,0},{1,1}}};
+    for(size_t i=0;i<ids.size();++i) {
+        Vec2 got_p{}, got_v{};
+        Mask m=b.mask(ids[i]);
+        b.visit(m,0,bit(p)|bit(v),[&](const Block &blk){
+            for(size_t r=0;r<blk.count;++r) if(static_cast<const Id*>(blk.ids)[r]==ids[i]) {
+                std::memcpy(&got_p,blk.col[p]+r*8,8);
+                std::memcpy(&got_v,blk.col[v]+r*8,8);
+            }
+        });
+        assert(got_p.x==want[i][0].x && got_p.y==want[i][0].y && got_v.x==want[i][1].x && got_v.y==want[i][1].y);
+    }
+
+    // Grid plus resources in one kernel.
+    World c;
+    int cp=c.define(V2), cn=c.define(I32);
+    int radius=c.define_resource(F32), hits=c.define_resource(I64);
+    const float r=1.5f;
+    std::memcpy(c.resource(radius),&r,4);
+    for(int i=0;i<5;++i) {
+        Id id=c.spawn(bit(cp)|bit(cn));
+        Vec2 at{float(i),0};
+        c.put(id,cp,&at);
+    }
+    Grid g;
+    assert(g.configure(c,cp,-1,0,0,1.0f) && g.build(c)==5);
+    const Grid *bound[]={&g};
+    int cf[]={cn,cp}, cr[]={radius,hits};
+    assert(run_native(c,Registry::get().find("test_crowd"),cf,2,0,0,0,Params{},Grids{bound,1},cr,2));
+    int64_t total_hits;
+    std::memcpy(&total_hits,c.resource(hits),8);
+    assert(total_hits==8); // Ends see one neighbour, the middle three see two.
+}
+
+static void culling(){
+    World w;
+    int p=w.define(V2), p3=w.define(V3);
+    const Vec2 points[]={{0,0},{5,0},{-5,0},{0,9},{2,2}};
+    for(auto &at : points) {
+        Id id=w.spawn(bit(p));
+        w.put(id,p,&at);
+    }
+    std::vector<float> out(5*8,-1.0f);
+    // Keep 0 <= x <= 4 and y <= 3: (0,0) and (2,2), in row order, packed first.
+    const float planes[]={-1,0,0,0, 1,0,0,4, 0,1,0,3};
+    size_t kept=99;
+    assert(w.transforms(p,0,0,out.data(),out.size(),-1,-1,-1,1.0f,planes,3,0.0f,&kept) && kept==2);
+    assert(out[3]==0 && out[7]==0 && out[11]==2 && out[15]==2 && out[16]==-1.0f);
+    // The margin admits (5,0), and a far plane with no rows inside keeps none.
+    assert(w.transforms(p,0,0,out.data(),out.size(),-1,-1,-1,1.0f,planes,3,1.0f,&kept) && kept==3);
+    const float none[]={0,0,1,-1}; // z <= -1, never true in 2D.
+    assert(w.transforms(p,0,0,out.data(),out.size(),-1,-1,-1,1.0f,none,1,0.0f,&kept) && kept==0);
+    assert(w.transforms(p,0,0,out.data(),out.size(),-1,-1,-1,1.0f,nullptr,0,0.0f,&kept) && kept==5);
+    assert(!w.transforms(p,0,0,out.data(),out.size(),-1,-1,-1,1.0f,nullptr,2,0.0f,&kept));
+    assert(!w.transforms(p,0,0,out.data(),out.size(),-1,-1,-1,1.0f,planes,3,std::nanf(""),&kept));
+    // 3D: one plane through the origin facing +Z keeps z <= 0.
+    for(float z : {-1.0f,0.0f,1.0f}) {
+        Id id=w.spawn(bit(p3));
+        Vec3 at{0,0,z};
+        w.put(id,p3,&at);
+    }
+    std::vector<float> out3(3*12);
+    const float front[]={0,0,1,0};
+    assert(w.transforms(p3,0,0,out3.data(),out3.size(),-1,-1,-1,1.0f,front,1,0.0f,&kept) && kept==2);
+    assert(out3[11]==-1.0f && out3[23]==0.0f);
+}
+
 int main(){
-    parity(true); parity(false); churn(); natives(); bulk(); presentation(); grids(); separation();
-    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids");
+    parity(true); parity(false); churn(); natives(); bulk(); presentation(); grids(); separation(); resources(); culling();
+    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling");
 }

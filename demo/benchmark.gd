@@ -94,6 +94,40 @@ func benchmark_grid() -> bool:
 			w.close()
 	return true
 
+# Oriented, interpolated 2D transforms for 50k entities, whole buffer versus a
+# view holding about a quarter of them.
+func benchmark_transforms() -> bool:
+	var w = World.new()
+	w.define_value("p",World.VEC2_F32)
+	w.define_value("last",World.VEC2_F32)
+	w.define_value("v",World.VEC2_F32)
+	w.freeze()
+	w.populate(["p","last","v"],50000)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 9
+	var p := PackedVector2Array()
+	p.resize(50000)
+	for i in 50000:
+		p[i] = Vector2(rng.randf()*1000, rng.randf()*1000)
+	w.set_column("p",p)
+	w.set_column("last",p)
+	w.set_column("v",PackedVector2Array(p))
+	for culled in [false, true]:
+		var options := {"previous": "last", "facing": "v", "alpha": 0.5}
+		if culled:
+			options["cull"] = Rect2(250, 250, 500, 500)
+		var samples := PackedFloat64Array()
+		var size := 0
+		for i in 60:
+			var t := Time.get_ticks_usec()
+			size = w.transforms("p",[],[],options).size()
+			if i >= 10:
+				samples.append(Time.get_ticks_usec()-t)
+		samples.sort()
+		print("transforms 50k, %s: p50 %.0f us  p95 %.0f us  rows %d" % ["culled to view" if culled else "all", samples[24], samples[47], size/8])
+	w.close()
+	return true
+
 func _init():
 	for scripted in [false,true]:
 		var w = World.new()
@@ -130,6 +164,9 @@ func _init():
 		quit(1)
 		return
 	if not benchmark_grid():
+		quit(1)
+		return
+	if not benchmark_transforms():
 		quit(1)
 		return
 	quit()

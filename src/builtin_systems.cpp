@@ -86,6 +86,38 @@ template<class T> void separate(Rows<Write<T>, Read<T>> rows, float dt, Params p
     }
 }
 
+// Reflects one axis off the walls at lo and hi and turns the velocity inward.
+// A reflection that would overshoot the far wall stops at the wall crossed.
+inline void bounce_axis(float &p, float &v, float lo, float hi) {
+    if (p < lo) {
+        p = lo + (lo - p);
+        if (p > hi) p = lo;
+        if (v < 0) v = -v;
+    } else if (p > hi) {
+        p = hi - (p - hi);
+        if (p < lo) p = hi;
+        if (v > 0) v = -v;
+    }
+}
+inline void bounce_all(Vec2 &p, Vec2 &v, Vec2 lo, Vec2 hi) {
+    bounce_axis(p.x, v.x, lo.x, hi.x);
+    bounce_axis(p.y, v.y, lo.y, hi.y);
+}
+inline void bounce_all(Vec3 &p, Vec3 &v, Vec3 lo, Vec3 hi) {
+    bounce_axis(p.x, v.x, lo.x, hi.x);
+    bounce_axis(p.y, v.y, lo.y, hi.y);
+    bounce_axis(p.z, v.z, lo.z, hi.z);
+}
+
+// Terms: position, velocity (both written). Resources: low corner, high corner.
+// Keeps positions inside the box by reflecting off its walls.
+template<class T> void bounce(Rows<Write<T>, Write<T>> rows, float, Params, Res<Read<T>, Read<T>> box) {
+    auto p = rows.template col<0>();
+    auto v = rows.template col<1>();
+    const T lo = box.template get<0>(), hi = box.template get<1>();
+    for (size_t i = 0; i < rows.size(); ++i) bounce_all(p[i], v[i], lo, hi);
+}
+
 const Registrar builtins[] = {
     {"move_f32", move<float>},
     {"move_vec2", move<Vec2>},
@@ -101,5 +133,7 @@ const Registrar builtins[] = {
     {"copy_vec3", copy<Vec3>},
     {"separate_vec2", separate<Vec2>, 2, 1},
     {"separate_vec3", separate<Vec3>, 2, 1},
+    {"bounce_vec2", bounce<Vec2>},
+    {"bounce_vec3", bounce<Vec3>},
 };
 } // namespace

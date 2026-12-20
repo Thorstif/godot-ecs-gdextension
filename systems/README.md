@@ -70,3 +70,31 @@ world.add_native_system(&"crowding", &"count_near_vec2", [&"crowd", &"position"]
 - The order of hits is fixed for a given world history, so sums over neighbours are deterministic. It is not sorted by distance.
 - Hits come from the grid's last rebuild. A bound grid rebuilds before the kernel runs in every step.
 - `run_native` refuses a binding with the wrong number of grids or a grid that has never been built.
+
+## Kernels that use world resources
+
+Add a last `sim::Res<...>` argument with `Read<T>` or `Write<T>` terms, after `Grids` if the kernel has one. `get<I>()` returns `T&` for write terms and `const T&` for read terms:
+
+```cpp
+// Terms: health (read). Resources: total health (written).
+const Registrar sum_health{"sum_health",
+    [](Rows<Read<float>> rows, float, Params, Res<Write<float>> total) {
+        auto hp = rows.col<0>();
+        for (size_t i = 0; i < rows.size(); ++i) total.get<0>() += hp[i];
+    }};
+```
+
+```gdscript
+world.define_resource(&"fleet_health", EcsWorld.F32)
+world.add_native_system(&"tally", &"sum_health", [&"health"], [], [], [],
+    PackedFloat32Array(), [], [&"fleet_health"])
+
+# Each physics tick: reset, step, read.
+world.set_resource(&"fleet_health", 0.0)
+world.step(delta)
+var health: float = world.get_resource(&"fleet_health")
+```
+
+- The kernel runs once per matching table and the resource keeps its value between those calls and between steps. Reset it yourself when you want a per-step total.
+- Pass one resource key per `Res` term, in order. Kinds must match and keys must be distinct.
+- In a template kernel, write `res.template get<0>()`.

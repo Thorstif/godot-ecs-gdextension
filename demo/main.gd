@@ -19,6 +19,7 @@ var projection: Node3D
 var camera: Camera3D
 var runtime := 0.0
 var us := 0.0
+var drawn := 0 # Instances inside the view after culling.
 var ui: CanvasLayer
 
 func _ready() -> void:
@@ -85,7 +86,7 @@ func _action(i: int) -> void:
 
 func _labels() -> void:
 	title.text = "ORBIT   /   %s" % ("3D" if spatial else "2D")
-	status.text = "%s entities    ·    %d FPS    ·    %d µs / step" % [COUNTS[count_index],Engine.get_frames_per_second(),roundi(us)]
+	status.text = "%s entities    ·    %d drawn    ·    %d FPS    ·    %d µs / step" % [COUNTS[count_index],drawn,Engine.get_frames_per_second(),roundi(us)]
 	var labels := ["View 2D" if spatial else "View 3D","Count +","Resume" if paused else "Pause","Run tests"]
 	for i in 4:
 		buttons.get_child(i).text = labels[i]
@@ -168,17 +169,20 @@ func _rebuild() -> void:
 			view.modulate = PALETTE[group]
 			view.multimesh = instances
 			plane.add_child(view)
-		instances.instance_count = n
 		layers.append(instances)
 	_labels()
 	_present()
 
 # alpha blends from last tick's position to the current one, so motion stays
-# smooth when the display runs faster than the physics tick.
+# smooth when the display runs faster than the physics tick. Entities outside
+# the view, plus a margin for the marker's size, are not drawn.
 func _present(alpha := 1.0) -> void:
-	var options := {"previous": "last", "facing": "speed", "alpha": alpha}
+	var view: Array[Plane] = World.view_planes_3d(camera,projection) if spatial else World.view_planes_2d(plane)
+	var options := {"previous": "last", "facing": "speed", "alpha": alpha, "cull": view,
+		"cull_margin": 0.05 if spatial else 2.0}
+	drawn = 0
 	for group in 3:
-		layers[group].buffer = world.transforms("point",["group%d"%group],[],options)
+		drawn += world.draw(layers[group],"point",["group%d"%group],[],options)
 
 func _physics_process(delta: float) -> void:
 	if paused:
@@ -204,6 +208,9 @@ func _smoke() -> void:
 	for mode in 2:
 		for i in 4:
 			await get_tree().process_frame
+		# View culling must keep what the camera sees: the orbits fill the view.
+		if drawn < COUNTS[count_index] / 2:
+			push_error("View culling drew %d of %d in %s" % [drawn, COUNTS[count_index], "3D" if spatial else "2D"])
 		if "--capture" in OS.get_cmdline_user_args():
 			await RenderingServer.frame_post_draw
 			get_viewport().get_texture().get_image().save_png("user://orbit%d.png"%mode)

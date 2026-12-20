@@ -5,9 +5,10 @@ enum { TAG, I32, I64, F32, VEC2_F32, VEC3_F32 }
 enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9, RETIRED_10, POPULATE, TRANSFORMS,
 	RETIRED_13, REMAINING, KERNEL_FIND, KERNEL_TERMS, KERNEL_TERM, KERNEL_PARAMS, KERNEL_RUN, KERNEL_COUNT, KERNEL_NAME,
 	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD, TRANSFORMS_EX, KERNEL_GRIDS, GRID_DEFINE,
-	GRID_BUILD, GRID_QUERY, GRID_TAKE }
+	GRID_BUILD, GRID_QUERY, GRID_TAKE, RESOURCE_DEFINE, RESOURCE_GET, RESOURCE_SET, KERNEL_RESOURCES, KERNEL_RESOURCE,
+	VISIBLE }
 const NEARBY_OPTIONS := ["limit", "key", "other_key"]
-const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "alpha"]
+const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "alpha", "cull", "cull_margin"]
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
 const WIDTH := [0, 4, 8, 4, 8, 12]
 const PACKED := [TYPE_NIL, TYPE_PACKED_INT32_ARRAY, TYPE_PACKED_INT64_ARRAY, TYPE_PACKED_FLOAT32_ARRAY,
@@ -26,6 +27,8 @@ var _fields := {}
 var _kinds := {}
 var _systems := {}
 var _grids := {} # Grid label -> native grid index.
+var _resources := {} # Resource key -> native resource index.
+var _resource_kinds := {}
 var _order := []
 var _pending := []
 var _queued := 0 # Entity operations in _pending, counted against command_limit.
@@ -57,6 +60,8 @@ func close() -> void:
 		return
 	_systems.clear()
 	_grids.clear()
+	_resources.clear()
+	_resource_kinds.clear()
 	_order.clear()
 	_events.clear()
 	_outbox.clear()
@@ -106,7 +111,10 @@ func _array(kind: int, n: int) -> Variant:
 	return result
 
 func _valid_value(key: StringName, value: Variant) -> bool:
-	match _kinds.get(key, -1):
+	return _valid_kind(_kinds.get(key, -1), value)
+
+func _valid_kind(kind: int, value: Variant) -> bool:
+	match kind:
 		TAG: return value is bool and value
 		I32: return value is int and value >= -2147483648 and value <= 2147483647
 		I64: return value is int
@@ -261,32 +269,146 @@ func populate(keys: Array, n: int) -> Error:
 ##   facing:   2D: F32 angle in radians or VEC2_F32 direction (0 faces +X).
 ##             3D: VEC3_F32 direction that the mesh's -Z axis turns toward.
 ##   scale:    F32 uniform scale.
+## MultiMesh buffer for every row with key (VEC2_F32 or VEC3_F32): 8 floats per
+## row in 2D, 12 in 3D. Rows lacking an option's column are skipped. Options:
+##   previous: column of key's type holding last tick's value. The drawn position
+##             is previous + (key - previous) * alpha.
+##   alpha:    0 to 1, default 1. Pass Engine.get_physics_interpolation_fraction()
+##             from _process to draw between physics ticks.
+##   facing:   2D: F32 angle in radians or VEC2_F32 direction (0 faces +X).
+##             3D: VEC3_F32 direction that the mesh's -Z axis turns toward.
+##   scale:    F32 uniform scale.
+##   cull:     keep only rows whose drawn position is inside: a Rect2 (2D), an
+##             AABB (3D) or an Array of Planes with outward normals, such as
+##             view_planes_2d() or view_planes_3d(). The result then holds only
+##             the kept rows.
+##   cull_margin: how far outside the region a position may be and still be
+##             kept, typically the mesh's radius. Default 0.
 func transforms(key: StringName, required: Array = [], excluded: Array = [], options: Dictionary = {}) -> PackedFloat32Array:
+	var buffer: Variant = _transforms(key, required, excluded, options)
+	if buffer == null:
+		return PackedFloat32Array()
+	if options.has("cull"):
+		buffer.resize(_db.op(Op.VISIBLE) * (8 if _kinds[key] == VEC2_F32 else 12))
+	return buffer
+
+## Fills multimesh from transforms() with the same arguments and returns the
+## number of instances drawn, or -1 on error. With cull, instance_count stays
+## the full row count and visible_instance_count limits drawing to the kept
+## rows, so the MultiMesh is not reallocated as the view moves. The MultiMesh
+## needs the matching transform format and no colors or custom data.
+func draw(multimesh: MultiMesh, key: StringName, required: Array = [], excluded: Array = [],
+		options: Dictionary = {}) -> int:
+	if not multimesh or not _kinds.has(key):
+		_fail("draw needs a MultiMesh and a known position column")
+		return -1
+	var flat: bool = _kinds[key] == VEC2_F32
+	if multimesh.transform_format != (MultiMesh.TRANSFORM_2D if flat else MultiMesh.TRANSFORM_3D) \
+			or multimesh.use_colors or multimesh.use_custom_data:
+		_fail("MultiMesh needs %s transforms and no colors or custom data" % ("2D" if flat else "3D"))
+		return -1
+	var buffer: Variant = _transforms(key, required, excluded, options)
+	if buffer == null:
+		return -1
+	var rows: int = buffer.size() / (8 if flat else 12)
+	var shown: int = _db.op(Op.VISIBLE) if options.has("cull") else rows
+	if multimesh.instance_count != rows:
+		multimesh.instance_count = rows
+	multimesh.buffer = buffer
+	multimesh.visible_instance_count = shown if options.has("cull") else -1
+	return shown
+
+## Planes bounding the visible part of the viewport, in item's local space.
+## Pass the node that holds the MultiMeshInstance2D, as transforms' cull option.
+static func view_planes_2d(item: CanvasItem) -> Array[Plane]:
+	var to_local := item.get_global_transform_with_canvas().affine_inverse()
+	var rect := item.get_viewport_rect()
+	var corners := [rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)]
+	var local: Array[Vector2] = []
+	var center := Vector2.ZERO
+	for corner in corners:
+		var p: Vector2 = to_local * corner
+		local.append(p)
+		center += p / 4.0
+	var planes: Array[Plane] = []
+	for i in 4:
+		var a := local[i]
+		var b := local[(i + 1) % 4]
+		var normal := Vector2(b.y - a.y, a.x - b.x).normalized()
+		if normal.dot(center - a) > 0:
+			normal = -normal
+		planes.append(Plane(Vector3(normal.x, normal.y, 0), normal.dot(a)))
+	return planes
+
+## The camera's view frustum, in space's local space (world space without one).
+## Pass the node that holds the MultiMeshInstance3D, as transforms' cull option.
+static func view_planes_3d(camera: Camera3D, space: Node3D = null) -> Array[Plane]:
+	var to_local := space.global_transform.affine_inverse() if space else Transform3D.IDENTITY
+	var planes: Array[Plane] = []
+	for plane in camera.get_frustum():
+		planes.append(to_local * plane)
+	return planes
+
+# Culling region as 4 floats per plane (normal x, y, z, d), or null if invalid.
+func _cull_planes(region: Variant, flat: bool) -> Variant:
+	var planes := []
+	if region is Rect2 and flat:
+		planes = [Plane(Vector3.LEFT, -region.position.x), Plane(Vector3.RIGHT, region.end.x),
+			Plane(Vector3.DOWN, -region.position.y), Plane(Vector3.UP, region.end.y)]
+	elif region is AABB and not flat:
+		planes = [Plane(Vector3.LEFT, -region.position.x), Plane(Vector3.RIGHT, region.end.x),
+			Plane(Vector3.DOWN, -region.position.y), Plane(Vector3.UP, region.end.y),
+			Plane(Vector3.FORWARD, -region.position.z), Plane(Vector3.BACK, region.end.z)]
+	elif region is Array:
+		planes = region
+	else:
+		return null
+	var out := PackedFloat32Array()
+	for plane in planes:
+		if not plane is Plane:
+			return null
+		out.append(plane.normal.x)
+		out.append(plane.normal.y)
+		out.append(plane.normal.z)
+		out.append(plane.d)
+	return out
+
+# Full-size buffer with kept rows first, or null after recording the error.
+func _transforms(key: StringName, required: Array, excluded: Array, options: Dictionary) -> Variant:
 	for name in options:
 		if name not in TRANSFORM_OPTIONS:
 			_fail("Unknown transform option: %s" % name)
-			return PackedFloat32Array()
+			return null
 	var extra := []
 	for name in ["previous", "facing", "scale"]:
 		if options.has(name):
 			extra.append(options[name])
 	if not _db or _unknown(required + excluded + [key] + extra) or _kinds[key] not in [VEC2_F32, VEC3_F32]:
-		return PackedFloat32Array()
+		_fail("transforms needs known columns and a VEC2_F32 or VEC3_F32 position")
+		return null
 	var m := _mask(required + [key] + extra)
 	var ex := _mask(excluded)
-	var lanes := 8 if _kinds[key] == VEC2_F32 else 12
+	var flat: bool = _kinds[key] == VEC2_F32
+	var lanes := 8 if flat else 12
 	var fields := []
 	for name in ["previous", "facing", "scale"]:
 		fields.append(_fields[options[name]] if options.has(name) else -1)
 	var alpha: Variant = options.get("alpha", 1.0)
-	if not (alpha is float or alpha is int):
-		_fail("Transform alpha must be a number")
-		return PackedFloat32Array()
+	var margin: Variant = options.get("cull_margin", 0.0)
+	if not (alpha is float or alpha is int) or not (margin is float or margin is int):
+		_fail("Transform alpha and cull_margin must be numbers")
+		return null
+	var planes: Variant = PackedFloat32Array()
+	if options.has("cull"):
+		planes = _cull_planes(options.cull, flat)
+		if planes == null:
+			_fail("cull must be a %s or an Array of Planes" % ("Rect2" if flat else "AABB"))
+			return null
 	var result: Variant = _db.op(Op.TRANSFORMS_EX, m, ex, _fields[key], fields[0], fields[1], fields[2], float(alpha),
-		_array(F32, lanes * _db.op(Op.COUNT, m, ex)))
+		float(margin), planes, _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
 	if not result is PackedFloat32Array:
 		_fail("Invalid transform options: previous must match %s, facing and scale need suitable types, alpha 0 to 1" % key)
-		return PackedFloat32Array()
+		return null
 	return result
 
 # id's mask as earlier commands in this log leave it, for ids not yet in shadow.
@@ -437,10 +559,11 @@ func native_systems() -> PackedStringArray:
 ## Kinds and the parameter count must match the kernel's signature. Write terms are
 ## the system's writes for ordering purposes. See src/native.hpp.
 ## Kernels that query spatial grids take one grid label per declared grid, in
-## order; the system then runs after those grids rebuild.
+## order; the system then runs after those grids rebuild. Kernels with a Res
+## argument take one resource key per resource term, in order.
 func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		required: Array = [], excluded: Array = [], after: Array = [],
-		params := PackedFloat32Array(), grids: Array = []) -> Error:
+		params := PackedFloat32Array(), grids: Array = [], resources: Array = []) -> Error:
 	if not _db or _frozen:
 		return _fail("Invalid system definition")
 	var id: int = _db.op(Op.KERNEL_FIND, String(kernel))
@@ -467,6 +590,16 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		grid_code |= _grids[grids[j]] << (8 * j)
 		if grids[j] not in order:
 			order.append(grids[j])
+	var terms_r: int = _db.op(Op.KERNEL_RESOURCES, id)
+	if resources.size() != terms_r:
+		return _fail("%s expects %d resources, got %d" % [kernel, terms_r, resources.size()])
+	var resource_code := terms_r << 48
+	for j in terms_r:
+		var term: int = _db.op(Op.KERNEL_RESOURCE, id, j)
+		var key = resources[j]
+		if not _resources.has(key) or _resource_kinds[key] != (term & 255) or resources.count(key) != 1:
+			return _fail("%s resource %d needs a distinct %s resource" % [kernel, j, SUFFIX.get(term & 255, str(term & 255))])
+		resource_code |= _resources[key] << (6 * j)
 	var reads := []
 	var writes := []
 	var code := terms << 48
@@ -482,8 +615,55 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		code |= _fields[key] << (6 * j)
 	var status := _register(label, reads, writes, Callable(), required, excluded, order, true)
 	if status == OK:
-		_systems[label].merge({"kernel": id, "fields": code, "grids": grid_code, "params": params.duplicate()})
+		_systems[label].merge({"kernel": id, "fields": code, "grids": grid_code, "resources": resource_code,
+			"params": params.duplicate()})
 	return status
+
+## Defines a world resource: one value of kind I32, I64, F32, VEC2_F32 or VEC3_F32
+## shared by the whole world, such as arena bounds or a team's score. It starts
+## at zero, or at value. Native kernels bind resources by key; scripts use
+## get_resource and set_resource at any time. Up to 64 per world, before freeze.
+func define_resource(key: StringName, kind: int, value: Variant = null) -> Error:
+	if _frozen or not _db or key.is_empty() or kind < I32 or kind > VEC3_F32:
+		return _fail("Invalid resource definition or world already frozen")
+	if _resources.has(key):
+		if _resource_kinds[key] != kind:
+			return _fail("Conflicting resource type: %s" % key)
+	else:
+		var i: int = _db.op(Op.RESOURCE_DEFINE, kind)
+		if i < 0:
+			return _fail("Maximum 64 resources")
+		_resources[key] = i
+		_resource_kinds[key] = kind
+	return OK if value == null else set_resource(key, value)
+
+## The resource's current value, or null for an unknown key.
+func get_resource(key: StringName) -> Variant:
+	if not _db or not _resources.has(key):
+		_fail("Unknown resource: %s" % key)
+		return null
+	var one: Variant = _db.op(Op.RESOURCE_GET, _resources[key], _array(_resource_kinds[key], 1))
+	return one[0]
+
+## Sets a resource immediately. Systems that run later in the same step see it.
+func set_resource(key: StringName, value: Variant) -> Error:
+	if not _db or not _resources.has(key):
+		return _fail("Unknown resource: %s" % key)
+	var kind: int = _resource_kinds[key]
+	if not _valid_kind(kind, value):
+		return _fail("Resource %s needs a %s value" % [key, ["", "I32", "I64", "F32", "Vector2", "Vector3"][kind]])
+	var one: Variant = _array(kind, 1)
+	one[0] = value
+	return OK if _db.op(Op.RESOURCE_SET, _resources[key], one) else _fail("Unexpected resource write failure")
+
+## Keeps pos inside [low, high] (VEC2_F32 or VEC3_F32 resources of pos's type)
+## by reflecting position and velocity at the walls, natively.
+func add_bounce(label: StringName, pos: StringName, velocity: StringName, low: StringName, high: StringName,
+		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
+	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32] or _kinds.get(pos) != _kinds.get(velocity):
+		return _fail("Bounce requires matching VEC2_F32 or VEC3_F32 columns")
+	return add_native_system(label, "bounce_" + SUFFIX[_kinds[pos]], [pos, velocity], required, excluded, after,
+		PackedFloat32Array(), [], [low, high])
 
 ## Spatial grid over a VEC2_F32 or VEC3_F32 column, rebuilt natively as a system
 ## of its own each step. Rows need pos (and key, when given) plus required and
@@ -674,7 +854,7 @@ func step(dt: float) -> Error:
 			if _db.op(Op.GRID_BUILD, sys.grid) < 0:
 				_fail("Grid rebuild failed")
 		elif sys.native:
-			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, dt, sys.params):
+			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, sys.resources, dt, sys.params):
 				_fail("Native kernel rejected its binding")
 		else:
 			_script(sys, dt)

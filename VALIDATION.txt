@@ -45,21 +45,24 @@ Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
 PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=true
 Passing isolation modes [False, True]
 
-Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage, transforms, spatial grids
-Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids
+Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage, spatial grids, world resources, transform culling
+Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling
 PASS  93,750  /  9fc5bab7
-RESULT 107 checks, 0 failures
-PASS  93,750  /  9fc5bab7    55e6c35d36/windows    coi=n/a
+RESULT 128 checks, 0 failures
+PASS  93,750  /  9fc5bab7    6ab06551c8/windows    coi=n/a
 DEMO OK
-native 10k Vector2, step only: p50 8 us  p95 9 us  callbacks 0
-script 10k Vector2, step only: p50 584 us  p95 593 us  callbacks 20
-churn 1024 of 10k, per-entity: p50 12773 us  p95 12831 us
-churn 1024 of 10k, bulk: p50 149 us  p95 153 us
-grid 10k, rebuild: p50 153 us  p95 157 us  neighbours 8.3
-grid 10k, rebuild + separate: p50 1681 us  p95 1696 us  neighbours 8.3
-grid 50k, rebuild: p50 793 us  p95 802 us  neighbours 8.0
-grid 50k, rebuild + separate: p50 10247 us  p95 10295 us  neighbours 8.2
+native 10k Vector2, step only: p50 7 us  p95 8 us  callbacks 0
+script 10k Vector2, step only: p50 582 us  p95 596 us  callbacks 20
+churn 1024 of 10k, per-entity: p50 13052 us  p95 13173 us
+churn 1024 of 10k, bulk: p50 147 us  p95 151 us
+grid 10k, rebuild: p50 146 us  p95 149 us  neighbours 8.3
+grid 10k, rebuild + separate: p50 1694 us  p95 1711 us  neighbours 8.3
+grid 50k, rebuild: p50 745 us  p95 758 us  neighbours 8.0
+grid 50k, rebuild + separate: p50 10064 us  p95 10164 us  neighbours 8.2
+transforms 50k, all: p50 887 us  p95 1080 us  rows 50000
+transforms 50k, culled to view: p50 788 us  p95 957 us  rows 12637
 Grid queries are checked against a full scan for 800 random 2D and 3D queries in tests/core.cpp.
+The demo smoke run fails if view culling draws fewer than half the entities, which would mean inverted planes. Demo captures at 1280x720 show all 10000 drawn in 2D and 3D.
 
 Physical iPhone | GitHub Pages, ordinary HTTPS (no COOP/COEP) | 2026-12-20
 Build 68b7ce469a/web_dlink_nothreads_release (flecs), commit 4699460

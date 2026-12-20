@@ -16,6 +16,7 @@ using Mask = int64_t;
 enum Kind { TAG, I32, I64, F32, V2, V3, KINDS };
 constexpr size_t width[] = {0,4,8,4,8,12};
 constexpr int MAX_FIELDS = 60;
+constexpr int MAX_RESOURCES = 64;
 constexpr size_t MAX_ROWS = (1u << 24) - 1;
 constexpr Mask bit(int i) { return Mask(1) << i; }
 using Bytes = unsigned char;
@@ -44,6 +45,14 @@ class World {
     std::vector<uint32_t> free_slots;
     int types = 0;
     int kinds[MAX_FIELDS]{};
+    // World resources: one typed value each, zero-initialized, at fixed addresses.
+    struct Resource {
+        int kind = -1;
+        alignas(8) Bytes data[16]{};
+    };
+    std::array<Resource,MAX_RESOURCES> resources_{};
+    int resource_count_ = 0;
+    std::vector<uint32_t> keep_; // Scratch: rows kept by transforms culling.
     static uint32_t index(Id id) { return uint32_t(id & MAX_ROWS); }
     Id encode(uint32_t i) const {
         return (Id(serial)<<43) | (Id(slots[i].gen)<<24) | i;
@@ -97,6 +106,14 @@ public:
         return types++;
     }
     int kind(int i) const { return i>=0 && i<types ? kinds[i] : -1; }
+    // A resource is a single world-wide value of kind I32, I64, F32, V2 or V3.
+    int define_resource(int kind) {
+        if(resource_count_==MAX_RESOURCES || kind<=TAG || kind>=KINDS) return -1;
+        resources_[resource_count_].kind=kind;
+        return resource_count_++;
+    }
+    int resource_kind(int i) const { return i>=0 && i<resource_count_ ? resources_[i].kind : -1; }
+    Bytes *resource(int i) { return resource_kind(i)<0 ? nullptr : resources_[i].data; }
     size_t size(int i) const { return kind(i)<0 ? 0 : width[kinds[i]]; }
     bool valid(Mask m) const { return m>=0 && m<bit(types); }
     Mask mask(Id id) const {
@@ -203,10 +220,16 @@ public:
     //           3D: VEC3 direction, which the mesh's -Z axis is turned toward.
     //           A zero direction leaves the basis unrotated.
     //   scale   F32 uniform scale.
+    // planes: plane_count planes of 4 floats (normal x, y, z, d). A row is kept
+    // only if normal . p - d <= margin for every plane, where p is the drawn
+    // position (z = 0 in 2D). Kept rows are packed at the front of dst and the
+    // rest of dst is left as it was; *visible, when given, receives their count.
     // Presentation only: uses sqrt, sin and cos, so results are not bit-exact
     // across platforms. Never feed them back into the simulation.
     bool transforms(int pos, Mask m, Mask ex, float *dst, size_t n,
-                    int prev = -1, int facing = -1, int scale = -1, float alpha = 1.0f) {
+                    int prev = -1, int facing = -1, int scale = -1, float alpha = 1.0f,
+                    const float *planes = nullptr, size_t plane_count = 0, float margin = 0.0f,
+                    size_t *visible = nullptr) {
         const int pk=kind(pos);
         if((pk!=V2 && pk!=V3) || !valid(m|ex) || !(alpha>=0.0f && alpha<=1.0f)) return false;
         if(prev!=-1 && kind(prev)!=pk) return false;
@@ -217,15 +240,28 @@ public:
         m|=cols;
         if(m & ex) return false;
         const size_t dim=pk==V2 ? 2 : 3;
-        if(n!=count(m,ex)*dim*4 || (n && !dst)) return false;
+        if(n!=count(m,ex)*dim*4 || (n && !dst) || (plane_count && !planes) || !(margin==margin)) return false;
+        size_t kept=0;
+        float *cursor=dst;
         visit(m,ex,cols,[&](const Block &b){
-            for(size_t row=0;row<b.count;++row) {
-                float p[3]{}, q[3]{};
-                std::memcpy(p,b.col[pos]+row*dim*4,dim*4);
+            // Fixed-size copies, so they compile to plain loads.
+            auto load=[&](const Bytes *src,float *to){
+                if(dim==2) std::memcpy(to,src,8);
+                else std::memcpy(to,src,12);
+            };
+            // Drawn position of a row: interpolated when prev is given, z = 0 in 2D.
+            auto drawn=[&](size_t row,float *p){
+                p[2]=0.0f;
+                load(b.col[pos]+row*dim*4,p);
                 if(prev!=-1) {
-                    std::memcpy(q,b.col[prev]+row*dim*4,dim*4);
+                    float q[3]{};
+                    load(b.col[prev]+row*dim*4,q);
                     for(size_t a=0;a<dim;++a) p[a]=q[a]+(p[a]-q[a])*alpha;
                 }
+            };
+            auto emit=[&](size_t row){
+                float p[3];
+                drawn(row,p);
                 float k=1.0f;
                 if(scale!=-1) std::memcpy(&k,b.col[scale]+row*4,4);
                 // Basis columns x, y, z (z unused in 2D).
@@ -259,14 +295,52 @@ public:
                         y[2]=z[0]*x[1]-z[1]*x[0];
                     }
                 }
-                // Row-major 2x4 (2D) or 3x4 (3D), as MultiMesh expects.
-                for(size_t r=0;r<dim;++r) {
-                    *dst++=x[r]*k; *dst++=y[r]*k;
-                    *dst++=dim==3 ? z[r]*k : 0.0f;
-                    *dst++=p[r];
+                // Row-major 2x4 (2D) or 3x4 (3D), as MultiMesh expects. Built in a
+                // local array and copied once, so stores into the buffer cannot
+                // force reloads of the captured settings.
+                float o[12];
+                for(size_t r=0;r<3;++r) {
+                    o[4*r]=x[r]*k; o[4*r+1]=y[r]*k;
+                    o[4*r+2]=z[r]*k;
+                    o[4*r+3]=p[r];
                 }
+                if(dim==2) {
+                    o[2]=0.0f; o[6]=0.0f;
+                    std::memcpy(cursor,o,32);
+                    cursor+=8;
+                } else {
+                    std::memcpy(cursor,o,48);
+                    cursor+=12;
+                }
+            };
+            if(!plane_count) {
+                for(size_t row=0;row<b.count;++row) emit(row);
+                kept+=b.count;
+                return;
             }
+            // Rows are not in spatial order, so visibility is a coin flip for the
+            // branch predictor. Decide it without branching and record the kept
+            // rows first, then build transforms for those rows only.
+            keep_.resize(b.count);
+            size_t n_keep=0;
+            for(size_t row=0;row<b.count;++row) {
+                float p[3];
+                drawn(row,p);
+                bool inside=true;
+                for(size_t j=0;j<plane_count;++j) {
+                    const float *pl=planes+4*j;
+                    float s=pl[0]*p[0];
+                    s=s+pl[1]*p[1];
+                    s=s+pl[2]*p[2];
+                    inside&=s-pl[3]<=margin;
+                }
+                keep_[n_keep]=uint32_t(row);
+                n_keep+=inside;
+            }
+            for(size_t i=0;i<n_keep;++i) emit(keep_[i]);
+            kept+=n_keep;
         });
+        if(visible) *visible=kept;
         return true;
     }
 };

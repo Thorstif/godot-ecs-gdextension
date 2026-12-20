@@ -28,6 +28,16 @@
 //                 g[0].near(pos[i], p[0], [&](const sim::Neighbor &) { ++n[i]; });
 //             }
 //         }, 1, 1};
+//
+// A last Res<...> argument binds world resources, typed like Rows terms:
+//
+//     [](sim::Rows<sim::Read<float>> rows, float, sim::Params, sim::Res<sim::Write<float>> total) {
+//         auto x = rows.col<0>();
+//         for (size_t i = 0; i < rows.size(); ++i) total.get<0>() += x[i];
+//     }
+//
+// Accepted signatures: (Rows, float, Params), then optionally Grids, then
+// optionally Res<...>, in that order.
 #include "world.hpp"
 #include "grid.hpp"
 #include <cstddef>
@@ -111,6 +121,28 @@ public:
     }
 };
 
+// Bound world resources for the duration of a call. get<I>() is T& for Write
+// terms and const T& for Read terms. Values persist between calls and steps.
+template<class... Terms>
+class Res {
+    static_assert(sizeof...(Terms) >= 1 && sizeof...(Terms) <= MAX_TERMS, "1 to 8 resource terms");
+    static_assert((valid_term<Terms>() && ...), "Resource terms must be Read<T> or Write<T> of int32_t, int64_t, float, Vec2 or Vec3");
+    Bytes *const *values_;
+public:
+    static constexpr int count = int(sizeof...(Terms));
+    explicit Res(Bytes *const *values) : values_(values) {}
+    template<size_t I> auto &get() const {
+        using TermI = std::tuple_element_t<I, std::tuple<Terms...>>;
+        using T = typename TermI::type;
+        if constexpr (TermI::write) return *reinterpret_cast<T *>(values_[I]);
+        else return *reinterpret_cast<const T *>(values_[I]);
+    }
+    static void describe(Term *out) {
+        int i = 0;
+        ((out[i++] = Term{kind_of<typename Terms::type>::value, Terms::write}), ...);
+    }
+};
+
 using ErasedFn = void (*)();
 struct Kernel {
     const char *name = nullptr;
@@ -119,8 +151,10 @@ struct Kernel {
     int param_count = 0;
     int grid_count = 0;
     bool takes_grids = false;
+    Term resources[MAX_TERMS]{};
+    int resource_count = 0;
     ErasedFn fn = nullptr;
-    void (*invoke)(ErasedFn, const Block &, const int *, float, Params, Grids) = nullptr;
+    void (*invoke)(ErasedFn, const Block &, const int *, float, Params, Grids, Bytes *const *) = nullptr;
     bool enabled = true;
 };
 
@@ -199,20 +233,18 @@ public:
 };
 
 template<class F> struct kernel_traits : kernel_traits<decltype(&F::operator())> {};
-template<class... Ts> struct kernel_traits<void (*)(Rows<Ts...>, float, Params)> {
+// Optional trailing arguments after Params: Grids, then Res<...>.
+template<class... Extra> struct extras { static constexpr bool valid = false; };
+template<> struct extras<> { static constexpr bool valid = true, grids = false; using res = void; };
+template<> struct extras<Grids> { static constexpr bool valid = true, grids = true; using res = void; };
+template<class... Us> struct extras<Res<Us...>> { static constexpr bool valid = true, grids = false; using res = Res<Us...>; };
+template<class... Us> struct extras<Grids, Res<Us...>> { static constexpr bool valid = true, grids = true; using res = Res<Us...>; };
+template<class... Ts, class... Extra> struct kernel_traits<void (*)(Rows<Ts...>, float, Params, Extra...)> : extras<Extra...> {
     using rows = Rows<Ts...>;
-    using pointer = void (*)(Rows<Ts...>, float, Params);
-    static constexpr bool grids = false;
+    using pointer = void (*)(Rows<Ts...>, float, Params, Extra...);
 };
-template<class... Ts> struct kernel_traits<void (*)(Rows<Ts...>, float, Params, Grids)> {
-    using rows = Rows<Ts...>;
-    using pointer = void (*)(Rows<Ts...>, float, Params, Grids);
-    static constexpr bool grids = true;
-};
-template<class C, class... Ts> struct kernel_traits<void (C::*)(Rows<Ts...>, float, Params) const>
-    : kernel_traits<void (*)(Rows<Ts...>, float, Params)> {};
-template<class C, class... Ts> struct kernel_traits<void (C::*)(Rows<Ts...>, float, Params, Grids) const>
-    : kernel_traits<void (*)(Rows<Ts...>, float, Params, Grids)> {};
+template<class C, class... Ts, class... Extra> struct kernel_traits<void (C::*)(Rows<Ts...>, float, Params, Extra...) const>
+    : kernel_traits<void (*)(Rows<Ts...>, float, Params, Extra...)> {};
 
 // Registers a kernel when constructed. Use one static instance per kernel.
 // grid_count (0 to 4) needs a kernel that takes Grids as its fourth argument.
@@ -222,6 +254,8 @@ struct Registrar {
         using Traits = kernel_traits<F>;
         using R = typename Traits::rows;
         using P = typename Traits::pointer;
+        using ResT = typename Traits::res;
+        static_assert(Traits::valid, "Kernel arguments: Rows, float, Params, then optionally Grids, then optionally Res<...>");
         P pointer = fn; // Captureless lambdas and plain functions only.
         Kernel k;
         k.name = name;
@@ -230,10 +264,20 @@ struct Registrar {
         k.param_count = param_count;
         k.grid_count = grid_count;
         k.takes_grids = Traits::grids;
+        if constexpr (!std::is_void_v<ResT>) {
+            ResT::describe(k.resources);
+            k.resource_count = ResT::count;
+        }
         k.fn = reinterpret_cast<ErasedFn>(pointer);
-        k.invoke = [](ErasedFn f, const Block &b, const int *fields, float dt, Params p, Grids g) {
-            if constexpr (Traits::grids) reinterpret_cast<P>(f)(R(b, fields), dt, p, g);
-            else reinterpret_cast<P>(f)(R(b, fields), dt, p);
+        k.invoke = [](ErasedFn f, const Block &b, const int *fields, float dt, Params p, Grids g, Bytes *const *res) {
+            auto call = reinterpret_cast<P>(f);
+            if constexpr (std::is_void_v<ResT>) {
+                if constexpr (Traits::grids) call(R(b, fields), dt, p, g);
+                else call(R(b, fields), dt, p);
+            } else {
+                if constexpr (Traits::grids) call(R(b, fields), dt, p, g, ResT(res));
+                else call(R(b, fields), dt, p, ResT(res));
+            }
         };
         id = Registry::get().add(k);
     }
@@ -269,15 +313,24 @@ inline int decode_grids(int64_t code, int *grids) {
 
 // Validates the binding, then calls the kernel once per nonempty matching table.
 // Columns join the required set. Returns false without running on any mismatch.
-// Every bound grid must be configured over this world and built.
+// Every bound grid must be configured over this world and built. resources
+// lists world resource indices, one per Res term, in order and distinct.
 inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask required,
-                       Mask exclude, float dt, Params params, Grids grids = {}) {
+                       Mask exclude, float dt, Params params, Grids grids = {},
+                       const int *resources = nullptr, int resource_count = 0) {
     const Kernel *k = Registry::get().at(id);
     if (!k || n != k->term_count || params.count != size_t(k->param_count) ||
         (params.count && !params.data) || grids.count != k->grid_count || (grids.count && !grids.items))
         return false;
     for (int j = 0; j < grids.count; ++j)
         if (!grids.items[j] || !grids.items[j]->built()) return false;
+    if (resource_count != k->resource_count || (resource_count && !resources)) return false;
+    Bytes *values[MAX_TERMS]{};
+    for (int j = 0; j < resource_count; ++j) {
+        if (world.resource_kind(resources[j]) != k->resources[j].kind) return false;
+        for (int i = 0; i < j; ++i) if (resources[i] == resources[j]) return false;
+        values[j] = world.resource(resources[j]);
+    }
     Mask columns = 0;
     for (int j = 0; j < n; ++j) {
         if (world.kind(fields[j]) != k->terms[j].kind || (columns & bit(fields[j]))) return false;
@@ -285,7 +338,7 @@ inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask 
     }
     if (!world.valid(required | exclude) || ((required | columns) & exclude)) return false;
     world.visit(required | columns, exclude, columns,
-                [&](const Block &b) { k->invoke(k->fn, b, fields, dt, params, grids); });
+                [&](const Block &b) { k->invoke(k->fn, b, fields, dt, params, grids, values); });
     return true;
 }
 

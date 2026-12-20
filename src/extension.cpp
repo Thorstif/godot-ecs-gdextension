@@ -31,6 +31,7 @@ using namespace sim;
  X(variant_get_type,VariantGetType) \
  X(variant_destroy,VariantDestroy) \
  X(variant_call,VariantCall) \
+ X(variant_get_ptr_internal_getter,GetVariantGetInternalPtrFunc) \
  X(packed_int32_array_operator_index_const,PackedInt32ArrayOperatorIndexConst) \
  X(packed_int64_array_operator_index_const,PackedInt64ArrayOperatorIndexConst) \
  X(packed_float32_array_operator_index_const,PackedFloat32ArrayOperatorIndexConst) \
@@ -94,6 +95,7 @@ struct Instance {
     World world;
     std::vector<Grid> grids;
     std::vector<Neighbor> found; // Script query scratch.
+    int64_t visible = 0;         // Rows kept by the last transforms call.
 };
 // Borrows a packed array argument of one exact type for the duration of a call.
 struct Packed {
@@ -110,6 +112,12 @@ struct Packed {
     Packed(const Packed&)=delete;
     Packed &operator=(const Packed&)=delete;
 };
+// The packed array inside an output argument, written in place. The facade passes
+// a fresh array that nothing else references, so writing does not trigger a
+// copy-on-write duplicate; a shared array would still be copied, safely.
+void *inner(C v,int kind){
+    return variant_get_ptr_internal_getter(packed[kind])(const_cast<V>(v));
+}
 // Copies a String argument into buf as UTF-8. False if not a String or too long.
 template<size_t N> bool read_name(C v,char (&buf)[N]){
     if(variant_get_type(v)!=T(STRING)) return false;
@@ -136,7 +144,12 @@ double real(C p){
 // 28 kernel grid count, 29 define grid (pos, key or -1, required, excluded, cell FLOAT),
 // 30 build grid, 31 query grid (grid, key mode 0 any / 1 equal / 2 differ, key,
 // limit or 0, point VECTOR3, radius FLOAT) returning the hit count, nearest first,
-// 32 take query hits (PackedInt64Array sized to the count).
+// 32 take query hits (PackedInt64Array sized to the count), 33 define resource (kind),
+// 34 get resource (index, packed array of 1), 35 set resource (index, packed array of 1),
+// 36 kernel resource count, 37 kernel resource term kind|write<<8,
+// 38 rows kept by the last transforms call.
+// Op 19 binds resources after grids, op 27 culls by planes (PackedFloat32Array,
+// 4 floats each) with a margin FLOAT before its output buffer.
 void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExtensionCallError *error){
     auto &inst=*static_cast<Instance*>(instance);
     auto &world=inst.world;
@@ -147,9 +160,9 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     };
     if(argc<1 || variant_get_type(args[0])!=T(INT)) return reply(-1);
     auto op=integer(args[0]);
-    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,8,1,2,2,4,4,2,2,9,2,6,2,7,2};
+    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,9,1,2,2,4,4,2,2,11,2,6,2,7,2,2,3,3,2,3,1};
     // Trailing non-integer arguments: packed arrays, floats, a Vector3 or a String.
-    constexpr int tails[]={0,0,0,0,0,0,1,1,1,1,0,0,1,1,0,1,0,0,0,2,0,0,1,1,2,1,1,2,0,1,0,2,1};
+    constexpr int tails[]={0,0,0,0,0,0,1,1,1,1,0,0,1,1,0,1,0,0,0,2,0,0,1,1,2,1,1,4,0,1,0,2,1,0,1,1,0,0,0};
     constexpr int ops=int(sizeof(counts)/sizeof(counts[0]));
     static_assert(sizeof(tails)==sizeof(counts),"one tail count per opcode");
     if(op<0 || op>=ops || argc!=counts[op]) return reply(-1);
@@ -198,25 +211,26 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             return reply(k ? k->param_count : -1);
         }
         case 19: {
-            // id, required, excluded, encoded fields, encoded grids, dt, PackedFloat32Array params
-            int fields[MAX_TERMS], grid_ids[MAX_KERNEL_GRIDS];
-            int n=decode_fields(a[4],fields), g=decode_grids(a[5],grid_ids);
-            if(n<0 || g<0 || variant_get_type(args[6])!=T(FLOAT) || variant_get_type(args[7])!=T(PACKED_FLOAT32_ARRAY))
+            // id, required, excluded, encoded fields, encoded grids, encoded resources,
+            // dt, PackedFloat32Array params
+            int fields[MAX_TERMS], grid_ids[MAX_KERNEL_GRIDS], res_ids[MAX_TERMS];
+            int n=decode_fields(a[4],fields), g=decode_grids(a[5],grid_ids), r=decode_fields(a[6],res_ids);
+            if(n<0 || g<0 || r<0 || variant_get_type(args[7])!=T(FLOAT) || variant_get_type(args[8])!=T(PACKED_FLOAT32_ARRAY))
                 return reply(0);
             const Grid *bound[MAX_KERNEL_GRIDS];
             for(int j=0;j<g;++j){
                 if(grid_ids[j]>=int(inst.grids.size())) return reply(0);
                 bound[j]=&inst.grids[grid_ids[j]];
             }
-            float dt=float(real(args[6]));
-            auto count=length(args[7]);
+            float dt=float(real(args[7]));
+            auto count=length(args[8]);
             if(!std::isfinite(dt) || count<0 || count>MAX_PARAMS) return reply(0);
             Storage values;
-            get_variant_to_type_constructor(T(PACKED_FLOAT32_ARRAY))(&values,const_cast<V>(args[7]));
+            get_variant_to_type_constructor(T(PACKED_FLOAT32_ARRAY))(&values,const_cast<V>(args[8]));
             Params params;
             params.count=size_t(count);
             params.data=count ? static_cast<const float*>(first_const(F32,&values)) : nullptr;
-            bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params,Grids{bound,g});
+            bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params,Grids{bound,g},res_ids,r);
             variant_get_ptr_destructor(T(PACKED_FLOAT32_ARRAY))(&values);
             return reply(ok);
         }
@@ -250,14 +264,21 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
         case 27: {
             if(!field_index(a[3])) return reply(0);
             for(int j=4;j<=6;++j) if(a[j]!=-1 && !field_index(a[j])) return reply(0);
-            if(variant_get_type(args[7])!=T(FLOAT)) return reply(0);
-            Packed buffer(args[8],packed[F32]);
-            if(!buffer.ok) return reply(0);
-            float *dst=buffer.n ? static_cast<float*>(first(F32,&buffer.s)) : nullptr;
-            if(!world.transforms(int(a[3]),a[1],a[2],dst,size_t(buffer.n),int(a[4]),int(a[5]),int(a[6]),float(real(args[7]))))
+            if(variant_get_type(args[7])!=T(FLOAT) || variant_get_type(args[8])!=T(FLOAT)) return reply(0);
+            Packed planes(args[9],packed[F32]);
+            if(!planes.ok || planes.n%4 || variant_get_type(args[10])!=packed[F32]) return reply(0);
+            const int64_t n=length(args[10]);
+            if(n<0) return reply(0);
+            void *buffer=inner(args[10],F32);
+            const float *cull=planes.n ? static_cast<const float*>(first_const(F32,&planes.s)) : nullptr;
+            float *dst=n ? static_cast<float*>(first(F32,buffer)) : nullptr;
+            size_t kept=0;
+            if(!world.transforms(int(a[3]),a[1],a[2],dst,size_t(n),int(a[4]),int(a[5]),int(a[6]),float(real(args[7])),
+                                 cull,size_t(planes.n/4),float(real(args[8])),&kept))
                 return reply(0);
+            inst.visible=int64_t(kept);
             variant_destroy(out);
-            get_variant_from_type_constructor(packed[F32])(out,&buffer.s);
+            get_variant_from_type_constructor(packed[F32])(out,buffer);
             return;
         }
         case 28: {
@@ -312,6 +333,32 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             get_variant_from_type_constructor(packed[I64])(out,&ids.s);
             return;
         }
+        case 33: return reply(world.define_resource(int(a[1]<0 || a[1]>=KINDS ? -1 : a[1])));
+        case 34:
+        case 35: {
+            int kind=world.resource_kind(a[1]<0 || a[1]>=MAX_RESOURCES ? -1 : int(a[1]));
+            if(kind<0) return reply(0);
+            Packed value(args[2],packed[kind]);
+            if(!value.ok || value.n!=1) return reply(0);
+            if(op==35) {
+                std::memcpy(world.resource(int(a[1])),first_const(kind,&value.s),width[kind]);
+                return reply(1);
+            }
+            std::memcpy(first(kind,&value.s),world.resource(int(a[1])),width[kind]);
+            variant_destroy(out);
+            get_variant_from_type_constructor(packed[kind])(out,&value.s);
+            return;
+        }
+        case 36: {
+            auto k=Registry::get().at(a[1]);
+            return reply(k ? k->resource_count : -1);
+        }
+        case 37: {
+            auto k=Registry::get().at(a[1]);
+            if(!k || a[2]<0 || a[2]>=k->resource_count) return reply(-1);
+            return reply(k->resources[a[2]].kind | (k->resources[a[2]].write ? 256 : 0));
+        }
+        case 38: return reply(inst.visible);
         case 20: return reply(Registry::get().size());
         case 21: {
             auto k=Registry::get().at(a[1]);
@@ -335,17 +382,22 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     if(kind<=TAG || variant_get_type(value)!=packed[kind]) return reply(0);
     auto n=length(value);
     if(n<0) return reply(0);
+    const bool output=op==6 || op==12;
+    if(output) {
+        void *array=inner(value,kind);
+        void *ptr=n ? first(kind,array) : nullptr;
+        bool ok=op==12 ? world.transforms(field,a[1],a[2],static_cast<float*>(ptr),n) :
+            world.transfer(a[1],a[2],field,ptr,n,false);
+        if(!ok) return reply(0);
+        variant_destroy(out);
+        get_variant_from_type_constructor(packed[kind])(out,array);
+        return;
+    }
     Storage array;
     get_variant_to_type_constructor(packed[kind])(&array,const_cast<V>(value));
-    bool output=op==6 || op==12;
-    void *ptr=!n?nullptr:(output?first(kind,&array):const_cast<void*>(first_const(kind,&array)));
-    bool ok=op==12 ? world.transforms(field,a[1],a[2],static_cast<float*>(ptr),n) :
-        op==8 ? (n==1 && world.put(a[1],field,ptr)) :
-        world.transfer(a[1],a[2],field,ptr,n,op==7);
-    if(output && ok){
-        variant_destroy(out);
-        get_variant_from_type_constructor(packed[kind])(out,&array);
-    }else reply(ok);
+    void *ptr=n ? const_cast<void*>(first_const(kind,&array)) : nullptr;
+    bool ok=op==8 ? (n==1 && world.put(a[1],field,ptr)) : world.transfer(a[1],a[2],field,ptr,n,true);
+    reply(ok);
     variant_get_ptr_destructor(packed[kind])(&array);
 }
 void *create(void*,GDExtensionBool notify){

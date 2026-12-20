@@ -149,7 +149,7 @@ w.add_native_system(&"drag", &"drag_vec2", [&"v"], [], [], [&"move"], PackedFloa
 - Term types are `int32_t`, `int64_t`, `float`, `sim::Vec2` and `sim::Vec3`, matching I32, I64, F32, VEC2_F32 and VEC3_F32. A kernel takes 1 to 8 terms and up to 64 float parameters. `col<I>()` is `T*` for write terms and `const T*` for read terms, valid for that call only. `rows.ids()` gives the rows' entity tokens.
 - add_native_system checks the kernel name, column count and kinds, distinct columns and the parameter count at registration, and the native side checks them again on every run. Write terms count as the system's writes. The optional required, excluded and after arguments work as for script systems.
 - A step crosses the bridge once per native system, then the kernel runs once per nonempty matching table. Kernels make no Godot calls and no per-row allocations, keep no pointers and cannot change structure. Use script systems and commands for spawns and component changes.
-- Built-in kernels: move_f32/vec2/vec3 (position, velocity), orbit_f32/vec2/vec3 (position, velocity, unit spring), damp_f32/vec2/vec3 (velocity, one parameter: rate per second), copy_f32/vec2/vec3 (target, source) and separate_vec2/vec3 (velocity, position; parameters radius and strength; one grid, see [Spatial grids](#spatial-grids)). EcsWorld.native_systems() lists every available name. If two kernels share a name, all of them are disabled and the extension prints an error at load. If no kernels registered at all, it prints that too.
+- Built-in kernels: move_f32/vec2/vec3 (position, velocity), orbit_f32/vec2/vec3 (position, velocity, unit spring), damp_f32/vec2/vec3 (velocity, one parameter: rate per second), copy_f32/vec2/vec3 (target, source), separate_vec2/vec3 (velocity, position; parameters radius and strength; one grid, see [Spatial grids](#spatial-grids)) and bounce_vec2/vec3 (position, velocity; resources low and high corner, see [World resources](#world-resources)). EcsWorld.native_systems() lists every available name. If two kernels share a name, all of them are disabled and the extension prints an error at load. If no kernels registered at all, it prints that too.
 - Kernels that feed parity checks should use plain multiply and add. The builds forbid FMA contraction, but std::fma, fast-math and transcendental functions can still differ across platforms.
 
 See systems/README.md for the full rules and a multi-term example.
@@ -176,6 +176,27 @@ var enemies := world.nearby(&"ships", Vector2(100, 0), 300.0, {"other_key": 1, "
 - In C++, a kernel takes a fourth Grids argument and declares how many grids it uses: grids[0].near(position, radius, [&](const sim::Neighbor &n) { ... }) visits every hit with its id, position, key and squared distance, in a fixed order for a given world history. See systems/README.md and separate() in src/builtin_systems.cpp.
 - Cost on Windows x64 (MSVC), with about 8 neighbours per query: a rebuild takes about 0.15 ms at 10k entities and 0.8 ms at 50k. Rebuild plus separation takes about 1.7 ms at 10k and 10 ms at 50k. benchmark.gd reports both.
 
+## World resources
+
+A resource is one value that belongs to the world rather than to an entity: arena bounds, a team's score, a timer.
+
+```gdscript
+# Before freeze(). Kinds: I32, I64, F32, VEC2_F32, VEC3_F32. Values start at zero.
+world.define_resource(&"arena_low", EcsWorld.VEC2_F32, Vector2(-500, -500))
+world.define_resource(&"arena_high", EcsWorld.VEC2_F32, Vector2(500, 500))
+world.define_resource(&"kills_blue", EcsWorld.I32)
+# Built-in native kernel that reflects entities off the arena walls.
+world.add_bounce(&"walls", &"position", &"velocity", &"arena_low", &"arena_high", [], [], [&"move"])
+
+# Any time, including inside script systems.
+world.set_resource(&"arena_high", Vector2(400, 400))
+var kills: int = world.get_resource(&"kills_blue")
+```
+
+- Up to 64 resources per world. set_resource takes effect immediately, so systems later in the same step see the new value; get_resource returns the current value.
+- A native kernel binds resources with a last Res<...> argument, typed like its column terms: Res<Read<float>, Write<int32_t>> and so on. res.get<0>() is a reference that stays valid for the call. add_native_system takes one resource key per term, in order, after the grid labels. Values persist across the kernel's calls for each table and across steps, so a kernel can accumulate into one. See systems/README.md.
+- Resources do not order systems. When one system writes a resource that another reads, order them with after.
+
 ## Script systems
 
 Register before freeze. The callback receives matching rows in packed batches. Every write column is also readable. Declare it once, in writes. This example uses a separate drag system after movement.
@@ -197,6 +218,7 @@ func drag(batch: EcsBatch, dt: float) -> Error:
 - entities(required, excluded), count(required, excluded), column(key, required, excluded) and transforms(key, required, excluded) return snapshots. Use identical filters for corresponding IDs and values. Writes can move rows. Never treat row numbers as handles.
 - set_column checks packed type and full length. transforms returns a flat 8- or 12-float buffer per row for MultiMesh with no custom/color lanes. Samples use fixed groups, not a spatial partition.
 - transforms(key, required, excluded, options) also orients, scales and interpolates. options can hold facing (2D: an F32 angle in radians or a VEC2_F32 direction, 0 faces +X; 3D: a VEC3_F32 direction that the mesh's -Z axis turns toward), scale (an F32 column) and previous plus alpha. With previous, the drawn position is previous + (key - previous) * alpha. Keep previous up to date with add_copy(label, previous, key), registered before the systems that move key, and pass Engine.get_physics_interpolation_fraction() as alpha from _process so motion stays smooth when the display runs faster than physics. Set previous equal to key when spawning, or new entities streak in from the origin for one tick. Rows without an option's column are skipped. The rotation maths uses sqrt, sin and cos, so buffers are for drawing only and may differ in the last bits between platforms. demo/main.gd uses all of this.
+- Culling: the cull option keeps only rows whose drawn position is inside a Rect2 (2D), an AABB (3D) or an Array of Planes with outward normals; cull_margin lets markers that straddle the edge stay, typically the mesh's radius. EcsWorld.view_planes_2d(node) and EcsWorld.view_planes_3d(camera, node) return the planes of what the viewport shows, in the local space of the node holding the MultiMesh. transforms() then returns only the kept rows. draw(multimesh, key, required, excluded, options) fills a MultiMesh in one call: it keeps instance_count at the full row count and sets visible_instance_count to the kept rows, so the MultiMesh is not reallocated as the view moves. Culling saves the transform work for off-screen rows and their GPU cost. At 50k rows with oriented, interpolated 2D transforms, a full buffer takes about 0.9 ms on Windows x64 and a view holding a quarter of the rows about 0.8 ms, since allocating the full buffer dominates; the gap grows with heavier transforms and smaller views.
 - spawn, spawn_many, add, remove, write, destroy and destroy_many apply immediately outside step. During callbacks they queue until the end of the tick. A negative spawn ticket can be used by subsequent queued commands. Resolve it after success and before the next step. Positive IDs include world, slot generation and index. Never serialize them as save IDs.
 - Batches are synchronous. Do not await, recurse or modify private fields. Submit every writable column once. A retained packed snapshot is safe, a retained batch cannot submit. Script callbacks must return an explicit Error. Engine script errors that do not propagate through the return value are outside this contract.
 - The script bridge gathers a full query including IDs, slices batches, stages outputs and scatters only after validation. The 16 MiB scratch check bounds estimated column payload, not total peak memory. Slices, Godot copy-on-write and allocator overhead cost extra. Tune batch_size, scratch_limit, command_limit and event_limit before stepping.
@@ -227,7 +249,7 @@ Every push to main that passes CI publishes the web export to GitHub Pages at ht
 
 ## Scope and release status
 
-The current build passed all 107 Godot checks on Windows x64 (MSVC), and CI runs the full suite on Linux x86-64 and both numerical fixtures in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the earlier Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities; the dense-only web build has not been rechecked on a phone. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a debug inspector, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling of transforms, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
+The current build passed all 128 Godot checks on Windows x64 (MSVC), and CI runs the full suite on Linux x86-64 and both numerical fixtures in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the earlier Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities; the dense-only web build has not been rechecked on a phone. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a debug inspector, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
 
 See VALIDATION.txt for recorded local results.
 
