@@ -1,0 +1,62 @@
+name: Build and test Sim ECS
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [dense, flecs]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify vendored Flecs
+        run: sha256sum -c third_party/flecs/SHA256SUMS
+      - name: Install stock editor
+        run: |
+          curl -fLsS -o editor.zip https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip
+          unzip -q editor.zip
+          chmod +x Godot_v4.7.2-stable_linux.x86_64
+          echo "GODOT=$PWD/Godot_v4.7.2-stable_linux.x86_64" >> "$GITHUB_ENV"
+      - name: Desktop integration and core tests
+        run: bash test.sh ${{ matrix.backend }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.backend }}
+          include-hidden-files: true
+          path: |
+            demo/
+            build/*.log
+      - name: Cross-compile Windows x64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y g++-mingw-w64-x86-64-posix
+          CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix bash build.sh windows ${{ matrix.backend }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.backend }}
+          path: demo/
+          include-hidden-files: true
+      - name: Install Emscripten and web templates
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 4.0.20
+          "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.20
+          curl -fLsS -o templates.zip https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_export_templates.tpz
+          dest="$HOME/.local/share/godot/export_templates/4.7.2.stable"
+          mkdir -p "$dest"
+          unzip -jq templates.zip 'templates/web*.zip' -d "$dest"
+      - name: Export stock single-threaded extension preset
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          bash web.sh ${{ matrix.backend }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-${{ matrix.backend }}
+          path: build/web/
+      - name: Chromium smoke test
+        run: |
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          python3 tests/browser.py

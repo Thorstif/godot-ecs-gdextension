@@ -1,0 +1,9 @@
+[configuration]
+entry_symbol="sim_ecs_init"
+compatibility_minimum="4.7.2"
+reloadable=false
+[libraries]
+linux.x86_64="res://addons/sim_ecs/bin/sim_ecs.so"
+windows.x86_64="res://addons/sim_ecs/bin/sim_ecs.dll"
+macos="res://addons/sim_ecs/bin/sim_ecs.dylib"
+web.wasm32="res://addons/sim_ecs/bin/sim_ecs.wasm"

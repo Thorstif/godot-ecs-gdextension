@@ -1,0 +1,41 @@
+Sim ECS | Godot 4.7.2 | Local verification
+Linux x86-64 headless and desktop Chromium 151 loopback. No physical phones.
+Step times are local observations only.
+GCC emitted array bounds warnings in the Flecs test at the invalid bit(60) spawn case. The boundary rejection assertion passed.
+
+Linux | dense
+Native PASS: 2 x 600 steps, FMA control, 30000 structural operations
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+Storage: dense
+PASS  93,750  /  9fc5bab7
+RESULT 58 checks, 0 failures
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+PASS  93,750  /  9fc5bab7    5709b200f8/linux    dense    coi=n/a
+DEMO OK
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+dense native 10k Vector2, step only: p50 25 us  p95 35 us  callbacks 0
+dense script 10k Vector2, step only: p50 665 us  p95 879 us  callbacks 20
+
+Linux | flecs
+Native PASS: 2 x 600 steps, FMA control, 30000 structural operations
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+Storage: flecs
+PASS  93,750  /  9fc5bab7
+RESULT 58 checks, 0 failures
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+PASS  93,750  /  9fc5bab7    3994f13fd7/linux    flecs    coi=n/a
+DEMO OK
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+flecs native 10k Vector2, step only: p50 27 us  p95 51 us  callbacks 0
+flecs script 10k Vector2, step only: p50 701 us  p95 1093 us  callbacks 20
+
+Desktop Chromium | Flecs
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
+PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=false
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
+PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=true
+Passing isolation modes [False, True]

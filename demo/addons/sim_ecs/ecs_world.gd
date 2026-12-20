@@ -1,0 +1,369 @@
+class_name EcsWorld
+extends RefCounted
+## Public frontend. Main thread only. Call close() on scene teardown.
+enum { TAG, I32, I64, F32, VEC2_F32, VEC3_F32 }
+enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, INTEGRATE, BACKEND, POPULATE, TRANSFORMS, ORBIT, REMAINING }
+const WIDTH := [0, 4, 8, 4, 8, 12]
+const Batch = preload("res://addons/sim_ecs/ecs_batch.gd")
+var batch_size := 512
+var scratch_limit := 16 * 1024 * 1024
+var command_limit := 65536
+var event_limit := 65536
+var tick := 0
+var callbacks := 0
+var staged_bytes := 0
+var _db := SimStorage.new()
+var _fields := {}
+var _kinds := {}
+var _systems := {}
+var _order := []
+var _pending := []
+var _events := []
+var _outbox := []
+var _resolved := {}
+var _next_ticket := -1
+var _frozen := false
+var _busy := false
+var _fault := false
+var _closing := false
+var _error := ""
+
+func backend() -> String:
+	return "flecs" if _db != null and _db.op(Op.BACKEND) else "dense"
+
+func last_error() -> String:
+	return _error
+
+func _fail(reason: String) -> Error:
+	_error = reason
+	if _busy:
+		_fault = true
+	return ERR_INVALID_DATA
+
+func close() -> void:
+	if _busy:
+		_closing = true
+		_fail("Closed while stepping")
+		return
+	_systems.clear()
+	_order.clear()
+	_events.clear()
+	_outbox.clear()
+	_pending.clear()
+	_resolved.clear()
+	_db = null
+
+func define_value(key: StringName, kind: int) -> Error:
+	if _frozen or not _db or key.is_empty() or kind < TAG or kind > VEC3_F32:
+		return _fail("Invalid definition or world already frozen")
+	if _fields.has(key):
+		return OK if _kinds[key] == kind else _fail("Conflicting type")
+	var i: int = _db.op(Op.DEFINE, kind)
+	if i < 0:
+		return _fail("Maximum 60 component types")
+	_fields[key] = i
+	_kinds[key] = kind
+	return OK
+
+func _mask(keys: Array) -> int:
+	var mask := 0
+	for key in keys:
+		if not _fields.has(key):
+			return -1
+		mask |= 1 << _fields[key]
+	return mask
+
+func _array(kind: int, n: int) -> Variant:
+	var result: Variant
+	match kind:
+		I32: result = PackedInt32Array()
+		I64: result = PackedInt64Array()
+		F32: result = PackedFloat32Array()
+		VEC2_F32: result = PackedVector2Array()
+		VEC3_F32: result = PackedVector3Array()
+	if result != null:
+		result.resize(n)
+	return result
+
+func _valid_value(key: StringName, value: Variant) -> bool:
+	match _kinds.get(key, -1):
+		TAG: return value is bool and value
+		I32: return value is int and value >= -2147483648 and value <= 2147483647
+		I64: return value is int
+		F32: return value is float or value is int
+		VEC2_F32: return value is Vector2
+		VEC3_F32: return value is Vector3
+	return false
+
+func _put(id: int, key: StringName, value: Variant) -> bool:
+	if _kinds[key] == TAG:
+		return true
+	var one = _array(_kinds[key], 1)
+	one[0] = value
+	return bool(_db.op(Op.PUT, id, _fields[key], one))
+
+func _queue(action: String, id: int, data: Dictionary) -> Error:
+	if not _db or _fault or not _frozen or _pending.size() >= command_limit:
+		return _fail("Invalid state or command limit reached")
+	for key in data:
+		if not _fields.has(key) or (action != "remove" and not _valid_value(key, data[key])):
+			return _fail("Invalid value for " + str(key))
+	_pending.append([action, id, data.duplicate()])
+	if _busy:
+		return OK
+	var result := _commit()
+	_pending.clear()
+	return result
+
+## During callbacks, spawn returns a negative ticket valid for this tick.
+func spawn(data: Dictionary) -> int:
+	var ticket := _next_ticket
+	_next_ticket -= 1
+	if _queue("spawn", ticket, data) != OK:
+		return 0
+	if _busy:
+		return ticket
+	var id: int = _resolved.get(ticket, 0)
+	_resolved.erase(ticket)
+	return id
+
+func resolve(ticket: int) -> int:
+	return _resolved.get(ticket, 0) if ticket < 0 else ticket
+
+func destroy(id: int) -> Error:
+	return _queue("destroy", id, {})
+
+func add(id: int, key: StringName, value: Variant = true) -> Error:
+	return _queue("add", id, {key: value})
+
+func remove(id: int, key: StringName) -> Error:
+	return _queue("remove", id, {key: true})
+
+func write(id: int, key: StringName, value: Variant) -> Error:
+	return _queue("set", id, {key: value})
+
+func alive(id: int) -> bool:
+	return _db != null and _db.op(Op.MASK, id) >= 0
+
+func populate(keys: Array, n: int) -> Error:
+	if not _db or not _frozen or _fault or _busy or n < 0 or _mask(keys) < 0:
+		return _fail("Invalid bulk spawn")
+	return OK if _db.op(Op.POPULATE, _mask(keys), n) else _fail("Capacity exceeded")
+
+func transforms(key: StringName, required: Array = [], excluded: Array = []) -> PackedFloat32Array:
+	var m := _mask(required + [key])
+	var ex := _mask(excluded)
+	if not _db or m < 0 or ex < 0 or _kinds[key] not in [VEC2_F32, VEC3_F32]:
+		return PackedFloat32Array()
+	var lanes := 8 if _kinds[key] == VEC2_F32 else 12
+	return _db.op(Op.TRANSFORMS, m, ex, _fields[key], _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
+
+func _commit() -> Error:
+	var shadow := {}
+	var spawns := 0
+	for cmd in _pending:
+		var id: int = cmd[1]
+		var bits := _mask(cmd[2].keys())
+		var m: int = shadow[id] if shadow.has(id) else _db.op(Op.MASK, id)
+		if cmd[0] == "spawn":
+			spawns += 1
+			shadow[id] = bits
+			continue
+		if m < 0:
+			if cmd[0] == "destroy" and shadow.has(id):
+				continue
+			return _fail("Stale entity or unresolved ticket")
+		match cmd[0]:
+			"destroy": shadow[id] = -1
+			"add": shadow[id] = m | bits
+			"remove": shadow[id] = m & ~bits
+			"set":
+				if (m & bits) != bits:
+					return _fail("Write to absent component")
+	if spawns > _db.op(Op.REMAINING):
+		return _fail("Insufficient spawn capacity")
+	for cmd in _pending:
+		var id := resolve(cmd[1])
+		var bits := _mask(cmd[2].keys())
+		match cmd[0]:
+			"spawn":
+				id = _db.op(Op.SPAWN, bits)
+				if id <= 0:
+					return _fail("Entity capacity exhausted")
+				_resolved[cmd[1]] = id
+			"destroy":
+				if alive(id):
+					_db.op(Op.ERASE, id)
+				continue
+			"add": _db.op(Op.CHANGE, id, _db.op(Op.MASK, id) | bits)
+			"remove":
+				_db.op(Op.CHANGE, id, _db.op(Op.MASK, id) & ~bits)
+				continue
+		for key in cmd[2]:
+			if not _put(id, key, cmd[2][key]):
+				return _fail("Component write failed")
+	return OK
+
+func count(required: Array = [], excluded: Array = []) -> int:
+	return _db.op(Op.COUNT, _mask(required), _mask(excluded)) if _db else 0
+
+func _read(m: int, ex: int, field: int, kind: int) -> Variant:
+	return _db.op(Op.READ, m, ex, field, _array(kind, _db.op(Op.COUNT, m, ex)))
+
+func entities(required: Array = [], excluded: Array = []) -> PackedInt64Array:
+	var m := _mask(required)
+	var ex := _mask(excluded)
+	if not _db or m < 0 or ex < 0:
+		return PackedInt64Array()
+	return _read(m, ex, -1, I64)
+
+func column(key: StringName, required: Array = [], excluded: Array = []) -> Variant:
+	var m := _mask(required + [key])
+	var ex := _mask(excluded)
+	if not _db or m < 0 or ex < 0 or _kinds[key] == TAG:
+		return null
+	return _read(m, ex, _fields[key], _kinds[key])
+
+func set_column(key: StringName, data: Variant, required: Array = [], excluded: Array = []) -> Error:
+	var m := _mask(required + [key])
+	var ex := _mask(excluded)
+	if not _db or _busy or _fault or m < 0 or ex < 0 or _kinds[key] == TAG:
+		return _fail("Invalid bulk write")
+	return OK if _db.op(Op.WRITE, m, ex, _fields[key], data) else _fail("Wrong column type or length")
+
+func add_batch_system(label: StringName, reads: Array, writes: Array, callback: Callable,
+		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
+	if not callback.is_valid():
+		return _fail("Invalid callback")
+	return _register(label, reads, writes, callback, required, excluded, after, false)
+
+func add_movement(label: StringName, pos: StringName, velocity: StringName,
+		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
+	if _kinds.get(pos, -1) < F32 or _kinds.get(pos) != _kinds.get(velocity):
+		return _fail("Movement requires matching floating-point columns")
+	return _register(label, [velocity], [pos], Callable(), required, excluded, after, true)
+
+## Symplectic Euler, unit spring about the origin. Writes both columns.
+func add_orbit(label: StringName, pos: StringName, velocity: StringName,
+		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
+	var status := add_movement(label, pos, velocity, required, excluded, after)
+	if status == OK:
+		_systems[label]["orbit"] = true
+	return status
+
+func _register(label: StringName, reads: Array, writes: Array, callback: Callable,
+		required: Array, excluded: Array, after: Array, native: bool) -> Error:
+	var columns := reads + writes
+	var m := _mask(columns + required)
+	var ex := _mask(excluded)
+	if not _db or _frozen or label.is_empty() or _systems.has(label) or m < 0 or ex < 0 or (m & ex):
+		return _fail("Invalid system definition")
+	for key in columns:
+		if columns.count(key) != 1 or _kinds[key] == TAG:
+			return _fail("Columns must be distinct values")
+	_systems[label] = {"label": label, "cols": columns, "writes": writes.duplicate(),
+		"callback": callback, "mask": m, "ex": ex, "after": after.duplicate(), "native": native}
+	return OK
+
+func freeze() -> Error:
+	if not _db or _busy or _fault:
+		return _fail("Cannot freeze")
+	if _frozen:
+		return OK
+	var done := {}
+	_order.clear()
+	while done.size() < _systems.size():
+		var previous := done.size()
+		for label in _systems:
+			var sys: Dictionary = _systems[label]
+			if not done.has(label) and done.has_all(sys.after):
+				_order.append(sys)
+				done[label] = true
+				break
+		if previous == done.size():
+			return _fail("Dependency cycle or unknown predecessor")
+	_frozen = true
+	return OK
+
+func post(event: Dictionary) -> Error:
+	if not _busy or _outbox.size() >= event_limit:
+		return _fail("Events require an active system and space")
+	_outbox.append(event.duplicate(true))
+	return OK
+
+func take_events() -> Array:
+	if _busy:
+		_fail("Cannot consume during a step")
+		return []
+	var result := _events
+	_events = []
+	return result
+
+func _script(sys: Dictionary, dt: float) -> Error:
+	var n: int = _db.op(Op.COUNT, sys.mask, sys.ex)
+	if batch_size < 1:
+		return _fail("Invalid batch size")
+	if n == 0:
+		return OK
+	var bytes := 8
+	for key in sys.cols:
+		bytes += WIDTH[_kinds[key]]
+	for key in sys.writes:
+		bytes += WIDTH[_kinds[key]]
+	if n * bytes > scratch_limit:
+		return _fail("System scratch limit exceeded")
+	var ids: PackedInt64Array = _read(sys.mask, sys.ex, -1, I64)
+	var columns := {}
+	var staged := {}
+	for key in sys.cols:
+		columns[key] = _read(sys.mask, sys.ex, _fields[key], _kinds[key])
+	for key in sys.writes:
+		staged[key] = _array(_kinds[key], 0)
+		staged_bytes += n * WIDTH[_kinds[key]]
+	var stride := batch_size
+	for start in range(0, n, stride):
+		var stop := mini(start + stride, n)
+		var inputs := {}
+		for key in sys.cols:
+			inputs[key] = columns[key].slice(start, stop)
+		var batch := Batch.new(inputs, sys.writes, ids.slice(start, stop))
+		callbacks += 1
+		var status: Variant = sys.callback.call(batch, dt) if sys.callback.is_valid() else null
+		var reason := batch._finish()
+		if _fault or not reason.is_empty() or not status is int or status != OK:
+			return _fail("Rows %d..%d: %s" % [start,stop,_error if _fault else (reason if reason else "Callback failed")])
+		for key in sys.writes:
+			staged[key].append_array(batch._outputs[key])
+	for key in sys.writes:
+		if not _db.op(Op.WRITE, sys.mask, sys.ex, _fields[key], staged[key]):
+			return _fail("Unexpected scatter failure")
+	return OK
+
+func step(dt: float) -> Error:
+	if not _db or not _frozen or _busy or _fault or not is_finite(dt) or dt < 0 or batch_size < 1:
+		return _fail("World not ready, invalid delta or reentrant step")
+	_busy = true
+	_error = ""
+	_resolved.clear()
+	callbacks = 0
+	staged_bytes = 0
+	for sys in _order:
+		if sys.native:
+			if not _db.op(Op.ORBIT if sys.get("orbit", false) else Op.INTEGRATE, _fields[sys.cols[1]], _fields[sys.cols[0]], sys.mask, sys.ex, dt):
+				_fail("Movement failed")
+		else:
+			_script(sys, dt)
+		if _fault:
+			_error = String(sys.label) + ": " + _error
+			break
+	if not _fault:
+		_commit()
+	if not _fault:
+		tick += 1
+		_events = _outbox
+	_outbox = []
+	_pending.clear()
+	_busy = false
+	if _closing:
+		close()
+	return ERR_INVALID_DATA if _fault else OK
