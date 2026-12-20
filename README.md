@@ -14,30 +14,28 @@ To use the extension in another project, see [Use Sim ECS in your own project](#
 
 ## Build from source
 
-Either Linux backend needs no downloads beyond a C++17 toolchain and Python 3 for the build ID. The archive includes the Godot 4.7.2 C header generated via godot --headless --dump-gdextension-interface. It retains the Godot MIT license. No SCons or godot-cpp installation is required.
+The build needs no downloads beyond a C++17 toolchain and Python 3 for the build ID. The archive includes the Godot 4.7.2 C header generated via godot --headless --dump-gdextension-interface. It retains the Godot MIT license. No SCons or godot-cpp installation is required.
 
 | Target | From the extracted root | Verification here |
 |---|---|---|
 | Linux x86-64 | bash build.sh linux | Built and tested with GCC 14.2 |
 | Windows x64 | ./build-windows.ps1 from any PowerShell | Built and tested with MSVC 14.51 (VS 18), Windows 11 |
 | macOS host arch | bash build.sh macos | Build recipe only, signing left to distributor |
-| Web from Linux | bash web.sh flecs | Passed desktop Chromium 151, both isolation modes |
-
-**Flecs 4.2.0** is bundled under third_party and is the default. Run bash test.sh dense for the optional dense backend. It compiles the C distribution directly into the extension. Include its upstream license when redistributing binaries.
+| Web from Linux | bash web.sh | Passed desktop Chromium in CI, both isolation modes |
 
 ```bash
-bash test.sh flecs
+bash test.sh
 ```
 
-The Flecs backend creates a private world, registers numeric fields and tags, caches one token query and filters matching tables by signature. It does not route through the Flecs pipeline. The included dense backend uses one table per signature and swap removal. Both implement World in src/world.hpp and use the same bridge. Do not compare their row orders or persist tokens across runs.
+Storage is a small archetype store in src/world.hpp: one table per component signature, one contiguous array per component, and swap removal. Entity handles pack a world serial, a slot generation and a slot index, so stale handles never resolve. Do not rely on row order or persist tokens across runs. Earlier versions also offered a Flecs 4.2.0 backend. It was removed because the code used none of Flecs' query, relationship or tooling features, while it made the binary several times larger (the Windows DLL went from about 980 KB to 206 KB without it) and was slower in every benchmark. It remains in git history.
 
 ### Windows
 
 Install Visual Studio 2019, 2022 or 18 (or the Build Tools) with the **Desktop development with C++** workload. No Developer PowerShell is needed: if cl.exe is not on PATH, the script finds the newest installation with vswhere and imports its x64 environment. Close the Godot editor first, since it locks the DLL.
 
 ```powershell
-./build-windows.ps1 -Backend flecs
-./test-windows.ps1 -Backend flecs -Godot "C:\path\to\Godot_v4.7.2-stable_win64.exe"
+./build-windows.ps1
+./test-windows.ps1 -Godot "C:\path\to\Godot_v4.7.2-stable_win64.exe"
 ```
 
 test-windows.ps1 is the Windows equivalent of test.sh. It builds the DLL, compiles and runs tests/core.cpp with the same flags, then runs the import, test.gd, the demo smoke run and the benchmark, failing on any Godot error line. It uses -Godot, else $env:GODOT, else godot.exe on PATH. The Windows GUI build of Godot detaches from the console, so run it by hand with the _console.exe build, or rely on the script, which redirects its output. MSVC uses /fp:strict, which disables FMA contraction like -ffp-contract=off, and /Brepro, so build.txt only changes when the code does. The MinGW cross-compile in CI (bash build.sh windows) is a compile check only.
@@ -46,8 +44,8 @@ test-windows.ps1 is the Windows equivalent of test.sh. It builds the DLL, compil
 
 The addon is a GDExtension plus two GDScript classes. It needs the standard single-precision Godot 4.7.2 and a library built for every platform you run or export on.
 
-1. **Build the libraries.** bin/ is not tracked in git, so a fresh clone has none. Build for your editor's host and each export target, as described in [Build from source](#build-from-source). On Windows run ./build-windows.ps1, which writes demo/addons/sim_ecs/bin/sim_ecs.dll. Web exports need bash web.sh flecs on Linux for sim_ecs.wasm.
-2. **Copy the folder.** Copy the whole demo/addons/sim_ecs folder to addons/sim_ecs in your project, and keep that exact path: sim_ecs.gdextension and the preload in ecs_world.gd both refer to res://addons/sim_ecs/. From bin/ you only need the libraries for your platforms (.dll for Windows, .so for Linux, .dylib for macOS, .wasm for web). build.txt and web-build.txt are build labels used by the demo and are optional. Keep FLECS-LICENSE.txt when you distribute a Flecs build.
+1. **Build the libraries.** bin/ is not tracked in git, so a fresh clone has none. Build for your editor's host and each export target, as described in [Build from source](#build-from-source). On Windows run ./build-windows.ps1, which writes demo/addons/sim_ecs/bin/sim_ecs.dll. Web exports need bash web.sh on Linux for sim_ecs.wasm.
+2. **Copy the folder.** Copy the whole demo/addons/sim_ecs folder to addons/sim_ecs in your project, and keep that exact path: sim_ecs.gdextension and the preload in ecs_world.gd both refer to res://addons/sim_ecs/. From bin/ you only need the libraries for your platforms (.dll for Windows, .so for Linux, .dylib for macOS, .wasm for web). build.txt and web-build.txt are build labels used by the demo and are optional.
 3. **Register the extension before the first import.** With the Godot editor closed, run prepare.py against your project folder (the one containing project.godot):
 
    ```bash
@@ -122,7 +120,7 @@ w.spawn_many({}, [&"p", &"v"], 100) # No values: pass a count.
 - Outside a step both apply immediately and spawn_many returns the new ids. During a callback they queue like other commands, and spawn_many returns one negative ticket per entity. Use the tickets in later commands of the same tick (for example add or destroy), and resolve them after the step.
 - destroy_many accepts repeated ids but not tickets or dead ids. It checks every id when called and fails without queuing anything if one is not alive.
 - During a step, each bulk command counts its rows against command_limit; outside a step there is no limit, since commands commit at once. Preflight treats bulk commands like the per-entity ones: a write, add or remove to an entity that an earlier destroy_many in the same tick destroys fails the whole tick, and nothing is applied.
-- Replacing 1,024 of 10,240 entities in one step took about 0.16 ms with dense storage and 0.76 ms with Flecs on Windows x64, against 13 to 14 ms with per-entity commands. benchmark.gd reports both.
+- Replacing 1,024 of 10,240 entities in one step took about 0.15 ms on Windows x64, against about 13 ms with per-entity commands. benchmark.gd reports both.
 
 ## Native systems
 
@@ -185,27 +183,27 @@ func drag(batch: EcsBatch, dt: float) -> Error:
 ## Validation
 
 ```bash
-GODOT=godot bash test.sh flecs
+GODOT=godot bash test.sh
 # Individual checks after importing the project
 godot --headless --path demo --script test.gd
 godot --headless --path demo -- --smoke
 godot --headless --path demo --script benchmark.gd
 ```
 
-On Windows run ./test-windows.ps1 -Backend flecs (or dense) instead of test.sh. Either runner requires the final success marker as well as a clean error log. tests/core.cpp covers 30,000 seeded structural operations, the numerical controls and the native kernel registry, binding checks and a project-style kernel, without Godot. demo/parity.gd runs both fixtures through the extension using 10,000 movers and 600 explicit steps per fixture. Expect 93,750 and 9fc5bab7. The native forced-FMA control should give 772edead. The test is deliberately independent of wall-clock FPS. The benchmark reports 200 timed steps after 20 warm-ups. It compares script and native paths only. It does not qualify the raw Flecs performance gate.
+On Windows run ./test-windows.ps1 instead of test.sh. Either runner requires the final success marker as well as a clean error log. tests/core.cpp covers 30,000 seeded structural operations, the numerical controls and the native kernel registry, binding checks and a project-style kernel, without Godot. demo/parity.gd runs both fixtures through the extension using 10,000 movers and 600 explicit steps per fixture. Expect 93,750 and 9fc5bab7. The native forced-FMA control should give 772edead. The test is deliberately independent of wall-clock FPS. The benchmark reports 200 timed steps after 20 warm-ups. It compares script and native movement and per-entity and bulk churn.
 
 ## Browser build and release checks
 
-Install the matching Godot 4.7.2 export templates and activate Emscripten 4.0.20 in a Linux shell. Run bash web.sh dense or bash web.sh flecs. The script builds a matching editor-host extension, the wasm side library, then exports the Web preset into build/web. Use a clean output folder between variants. Run python3 tests/browser.py with Playwright and Chromium installed. It serves loopback locally in two separate contexts and looks for both checksums and the isolation result. The workflow under .github/workflows automates these steps when placed at a repository root. It has not run in this environment.
+Install the matching Godot 4.7.2 export templates and activate Emscripten 4.0.20 in a Linux shell. Run bash web.sh. The script builds a matching editor-host extension, the wasm side library, then exports the Web preset into build/web. Run python3 tests/browser.py with Playwright and Chromium installed. It serves loopback locally in two separate contexts and looks for both checksums, the build ID and the isolation result, failing on uncaught page errors. CI runs these steps on every push.
 
 Publish the complete web output over HTTPS with application/wasm. Use the Compatibility renderer, extension support on, threads off. Test a physical iPhone and Android device, both directly and embedded. Collect the browser console, template name, actual isolation status, cold/warm starts, background resume, rotation and sustained frame timings. The printed hash identifies the extension binary, not the entire export. The template label is the intended preset. Verify the installed template independently.
 
 ### Phone testing via GitHub Pages
 
-Every push to main that passes CI publishes the web exports to GitHub Pages: the Flecs build at https://thorstif.github.io/godot-ecs-gdextension/ and the dense build under /dense/. Enable it once under Settings > Pages > Source: GitHub Actions. Open the URL on each phone. The demo runs both numerical fixtures on start and shows the result on the bottom line, and Run tests repeats them. A pass reads PASS  93,750  /  9fc5bab7, followed by the build ID, backend and coi=false. Record the device, OS, browser version, that line, cold and warm start, resume from background and rotation. GitHub Pages cannot send COOP/COEP headers, so it only covers the ordinary HTTPS case. The isolated case needs a host that can set headers.
+Every push to main that passes CI publishes the web export to GitHub Pages at https://thorstif.github.io/godot-ecs-gdextension/. Enable it once under Settings > Pages > Source: GitHub Actions. Open the URL on each phone. The demo runs both numerical fixtures on start and shows the result on the bottom line, and Run tests repeats them. A pass reads PASS  93,750  /  9fc5bab7, followed by the build ID and coi=false. Record the device, OS, browser version, that line, cold and warm start, resume from background and rotation. GitHub Pages cannot send COOP/COEP headers, so it only covers the ordinary HTTPS case. The isolated case needs a host that can set headers.
 
 ## Scope and release status
 
-Both backends passed all 85 Godot checks on Windows x64 (MSVC). Linux x86-64 passed the earlier 58-check suite locally and runs the current suite in CI. The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
+The current build passed all 85 Godot checks on Windows x64 (MSVC), and CI runs the full suite on Linux x86-64 and both numerical fixtures in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the earlier Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities; the dense-only web build has not been rechecked on a phone. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a debug inspector, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
 
 See VALIDATION.txt for recorded local results. The included header carries its own license. External dependencies retain their upstream licenses.

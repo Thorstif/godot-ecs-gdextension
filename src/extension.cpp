@@ -118,7 +118,7 @@ double real(C p){
     return x;
 }
 // Opcodes: 0 define, 1 spawn, 2 erase, 3 mask, 4 change, 5 count, 6 read, 7 write,
-// 8 put, 9 retired, 10 backend, 11 populate, 12 transforms, 13 retired, 14 remaining,
+// 8 put, 9 retired, 10 retired, 11 populate, 12 transforms, 13 retired, 14 remaining,
 // 15 kernel id by name, 16 term count, 17 term kind|write<<8, 18 param count,
 // 19 run kernel, 20 kernel slot count, 21 kernel name, 22 registration problem by name,
 // 23 spawn many (mask, n, PackedInt64Array out), 24 put many (field, ids, values),
@@ -159,6 +159,7 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
         }
         case 9:
         case 13: return reply(-1); // Retired: movement and orbit are registered kernels now.
+        case 10: return reply(-1); // Retired: backend query; dense storage is the only backend.
         case 15: {
             char name[MAX_NAME+1];
             return reply(read_name(args[1],name) ? Registry::get().find(name) : -1);
@@ -236,12 +237,6 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             variant_get_ptr_destructor(T(STRING))(&text);
             return;
         }
-        case 10:
-#ifdef SIM_FLECS
-            return reply(1);
-#else
-            return reply(0);
-#endif
     }
     const int64_t raw_field=op==8?a[2]:a[3];
     // -1 selects entity tokens. Reject anything else outside the field range

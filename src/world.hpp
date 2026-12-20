@@ -7,9 +7,6 @@
 #include <map>
 #include <utility>
 #include <atomic>
-#ifdef SIM_FLECS
-#include "flecs.h"
-#endif
 
 namespace sim {
 using Id = int64_t;
@@ -33,7 +30,7 @@ class World {
     struct Slot {
         uint32_t gen = 1;
         Mask mask = -1;
-        uint64_t row = 0; // dense row or Flecs entity
+        uint64_t row = 0; // Row in the table for mask
     };
     inline static std::atomic<uint32_t> next{1};
     uint32_t serial;
@@ -45,34 +42,6 @@ class World {
     Id encode(uint32_t i) const {
         return (Id(serial)<<43) | (Id(slots[i].gen)<<24) | i;
     }
-#ifdef SIM_FLECS
-    ecs_world_t *ecs = ecs_mini();
-    ecs_entity_t fields[MAX_FIELDS]{}, token{};
-    ecs_query_t *all{};
-    ecs_entity_t component(int size, int alignment) {
-        ecs_component_desc_t desc{};
-        desc.type.size = size;
-        desc.type.alignment = alignment;
-        return ecs_component_init(ecs, &desc);
-    }
-    void move(Id id, Mask to) {
-        auto &s = slots[index(id)];
-        Mask old = s.mask;
-        if (old == -1) {
-            s.row = ecs_new(ecs);
-            ecs_set_id(ecs,s.row,token,sizeof(id),&id);
-            old = 0;
-        }
-        Bytes zero[16]{};
-        for (int i=0;i<types;++i) {
-            if (!((old ^ to) & bit(i))) continue;
-            if (!(to & bit(i))) ecs_remove_id(ecs,s.row,fields[i]);
-            else if (size(i)) ecs_set_id(ecs,s.row,fields[i],size(i),zero);
-            else ecs_add_id(ecs,s.row,fields[i]);
-        }
-        s.mask = to;
-    }
-#else
     struct Table {
         std::vector<Id> ids;
         std::array<std::vector<Bytes>,MAX_FIELDS> data;
@@ -110,32 +79,15 @@ class World {
         s.row=r;
         s.mask=to;
     }
-#endif
 public:
     World() : serial(next.load()) {
         while(serial < (1u<<20) && !next.compare_exchange_weak(serial,serial+1)) {}
-#ifdef SIM_FLECS
-        token=component(8,alignof(Id));
-        ecs_query_desc_t q{};
-        q.terms[0].id=token;
-        q.cache_kind=EcsQueryCacheAuto;
-        all=ecs_query_init(ecs,&q);
-#endif
-    }
-    ~World() {
-#ifdef SIM_FLECS
-        if(all) ecs_query_fini(all);
-        ecs_fini(ecs);
-#endif
     }
     World(const World&)=delete;
     World& operator=(const World&)=delete;
     int define(int kind) {
         if(types==MAX_FIELDS || kind<0 || kind>=KINDS) return -1;
         kinds[types]=kind;
-#ifdef SIM_FLECS
-        fields[types]=kind==TAG ? ecs_new(ecs) : component(int(width[kind]),kind==I64?int(alignof(Id)):4);
-#endif
         return types++;
     }
     int kind(int i) const { return i>=0 && i<types ? kinds[i] : -1; }
@@ -165,12 +117,8 @@ public:
         Mask old=mask(id);
         if(old<0) return false;
         auto &s=slots[index(id)];
-#ifdef SIM_FLECS
-        ecs_delete(ecs,s.row);
-#else
         remove_row(tables.at(old),old,s.row);
         if(tables.at(old).ids.empty()) tables.erase(old);
-#endif
         s.mask=-1;
         if(++s.gen < (1u<<19)) free_slots.push_back(index(id));
         return true;
@@ -179,11 +127,7 @@ public:
         auto m=mask(id);
         if(m<0 || !size(i) || !(m & bit(i)) || !src) return false;
         auto &s=slots[index(id)];
-#ifdef SIM_FLECS
-        ecs_set_id(ecs,s.row,fields[i],size(i),src);
-#else
         std::memcpy(tables.at(m).data[i].data()+s.row*size(i),src,size(i));
-#endif
         return true;
     }
     // Bulk operations. Each validates everything before changing anything.
@@ -220,28 +164,12 @@ public:
     }
     template<class F> void visit(Mask required, Mask exclude, Mask columns, F fn) {
         if(!valid(required|exclude|columns) || (columns & ~required)) return;
-#ifdef SIM_FLECS
-        auto it=ecs_query_iter(ecs,all);
-        while(ecs_query_next(&it)) {
-            if(!it.count) continue;
-            auto ids=ecs_table_get_id(ecs,it.table,token,it.offset);
-            Id first;
-            std::memcpy(&first,ids,sizeof(first));
-            Mask m=mask(first);
-            if((m&required)!=required || (m&exclude)) continue;
-            Block b{m,size_t(it.count),ids};
-            for(int i=0;i<types;++i) if((columns&bit(i)) && size(i))
-                b.col[i]=static_cast<Bytes*>(ecs_table_get_id(ecs,it.table,fields[i],it.offset));
-            fn(b);
-        }
-#else
         for(auto &[m,t] : tables) {
             if(t.ids.empty() || (m&required)!=required || (m&exclude)) continue;
             Block b{m,t.ids.size(),t.ids.data()};
             for(int i=0;i<types;++i) if(columns&bit(i)) b.col[i]=t.data[i].data();
             fn(b);
         }
-#endif
     }
     size_t count(Mask m,Mask ex) {
         size_t n=0;

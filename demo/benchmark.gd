@@ -54,7 +54,7 @@ func benchmark_churn() -> bool:
 			if i >= 10:
 				samples.append(elapsed)
 		samples.sort()
-		print("%s churn 1024 of 10k, %s: p50 %.0f us  p95 %.0f us" % [churn_world.backend(), "bulk" if bulk else "per-entity", samples[29], samples[56]])
+		print("churn 1024 of 10k, %s: p50 %.0f us  p95 %.0f us" % ["bulk" if bulk else "per-entity", samples[29], samples[56]])
 		churn_world.close()
 	return true
 
@@ -88,7 +88,7 @@ func _init():
 		if w.column("p").count(Vector2(220.0/64,0)) != 10000:
 			quit(1)
 			return
-		print("%s %s 10k Vector2, step only: p50 %.0f us  p95 %.0f us  callbacks %d" % [w.backend(), "script" if scripted else "native",samples[99],samples[189],w.callbacks])
+		print("%s 10k Vector2, step only: p50 %.0f us  p95 %.0f us  callbacks %d" % ["script" if scripted else "native",samples[99],samples[189],w.callbacks])
 		w.close()
 	if not benchmark_churn():
 		quit(1)

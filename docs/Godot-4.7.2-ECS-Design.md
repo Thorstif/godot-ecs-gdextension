@@ -2,6 +2,8 @@
 
 **Engineering proposal · Revision 4 · 20 December 2026**
 
+> **Implementation note (20 December 2026).** The Flecs backend has since been removed. The implementation uses its own dense archetype storage behind the same World API in src/world.hpp. Flecs references below describe the original proposal, not the current code.
+
 > Ship the ECS as one C++ GDExtension per target. Link Flecs and native game systems into that library, use the stock Godot editor, and qualify single-threaded web exports on phones first.
 
 ### Decision and scope

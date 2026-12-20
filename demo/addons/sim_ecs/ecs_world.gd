@@ -2,7 +2,7 @@ class_name EcsWorld
 extends RefCounted
 ## Public frontend. Main thread only. Call close() on scene teardown.
 enum { TAG, I32, I64, F32, VEC2_F32, VEC3_F32 }
-enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9, BACKEND, POPULATE, TRANSFORMS,
+enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9, RETIRED_10, POPULATE, TRANSFORMS,
 	RETIRED_13, REMAINING, KERNEL_FIND, KERNEL_TERMS, KERNEL_TERM, KERNEL_PARAMS, KERNEL_RUN, KERNEL_COUNT, KERNEL_NAME,
 	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD }
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
@@ -36,9 +36,6 @@ var _busy := false
 var _fault := false
 var _closing := false
 var _error := ""
-
-func backend() -> String:
-	return "flecs" if _db != null and _db.op(Op.BACKEND) else "dense"
 
 func last_error() -> String:
 	return _error

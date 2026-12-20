@@ -1,11 +1,9 @@
 """Exercise the exported game with and without isolation on loopback.
 
-Usage: python3 tests/browser.py <backend>. Passes only when the page reports
-both parity fixtures for that backend and the build in web-build.txt, without
-uncaught page errors.
+Usage: python3 tests/browser.py. Passes only when the page reports both parity
+fixtures for the build in web-build.txt, without uncaught page errors.
 """
 import os
-import sys
 import functools
 import http.server
 import pathlib
@@ -23,14 +21,11 @@ repo = pathlib.Path(__file__).resolve().parents[1]
 root = repo / "build" / "web"
 if not (root / "index.html").exists():
     raise SystemExit("Run web.sh first")
-if len(sys.argv) != 2 or sys.argv[1] not in ("dense", "flecs"):
-    raise SystemExit("Usage: browser.py dense|flecs")
-backend = sys.argv[1]
 build = (repo / "demo" / "addons" / "sim_ecs" / "web-build.txt").read_text().strip()
 
 def matches(text, iso):
     return ("PASS" in text and "9fc5bab7" in text and build in text
-            and f"    {backend}    " in text and "coi=" + str(iso).lower() in text)
+            and "coi=" + str(iso).lower() in text)
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM"),args=["--enable-unsafe-swiftshader"])
     passed = []

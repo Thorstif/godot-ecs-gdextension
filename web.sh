@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-backend=${1:-flecs}
-./build.sh linux "$backend"
-./build.sh web "$backend"
+./build.sh linux
+./build.sh web
 mkdir -p build/web
 "${GODOT:-godot}" --headless --path demo --import
 "${GODOT:-godot}" --headless --path demo --export-release Web "$PWD/build/web/index.html"

@@ -2,9 +2,6 @@
 # Works from any PowerShell (5.1 or 7): if cl.exe is not on PATH, the newest
 # Visual Studio (2019, 2022, 18 or Build Tools) with the C++ x64 tools is
 # located with vswhere and its x64 environment is imported.
-param(
-    [ValidateSet("dense", "flecs")][string]$Backend = "flecs"
-)
 $ErrorActionPreference = "Stop"
 
 function Import-MsvcEnvironment {
@@ -43,17 +40,9 @@ try {
     # /fp:strict keeps IEEE semantics and disables FMA contraction, the MSVC
     # equivalent of -fno-fast-math -ffp-contract=off (design section 10).
     $flags = @("/nologo", "/O2", "/fp:strict", "/MT", "/W3", "/Brepro")
-    $extra = @()
-    if ($Backend -eq "flecs") {
-        $dir = "third_party/flecs/distr"
-        if (-not (Test-Path "$dir/flecs.c")) { throw "Fetch Flecs v4.2.0 into third_party/flecs first" }
-        & cl.exe @flags /std:c11 /c "$dir/flecs.c" /Fobuild/flecs.obj
-        if ($LASTEXITCODE -ne 0) { throw "Flecs compilation failed" }
-        $extra = @("/DSIM_FLECS", "/I$dir", "build/flecs.obj", "ws2_32.lib")
-    }
     # The bridge, built-in kernels and any project kernels under systems/.
     $sources = @(Get-ChildItem src/*.cpp, systems/*.cpp -ErrorAction SilentlyContinue | Resolve-Path -Relative)
-    & cl.exe @flags /EHsc /std:c++17 /Isrc /LD @sources /Fobuild\ @extra /link /Brepro "/OUT:$dll" /IMPLIB:build/sim_ecs.lib
+    & cl.exe @flags /EHsc /std:c++17 /Isrc /LD @sources /Fobuild\ /link /Brepro "/OUT:$dll" /IMPLIB:build/sim_ecs.lib
     if ($LASTEXITCODE -ne 0) { throw "Extension build failed" }
 
     # Seed the extension list before the first editor scan (same as prepare.py).
@@ -64,7 +53,7 @@ try {
 
     $id = (Get-FileHash $dll -Algorithm SHA256).Hash.Substring(0, 10).ToLowerInvariant()
     Set-Content -Path "demo/addons/sim_ecs/build.txt" -Value "$id/windows" -Encoding ascii
-    Write-Host "Built windows ($Backend) $id"
+    Write-Host "Built windows $id"
 } finally {
     Pop-Location
 }

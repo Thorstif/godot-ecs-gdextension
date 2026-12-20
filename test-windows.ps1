@@ -2,20 +2,17 @@
 # demo smoke run and benchmark against the freshly built DLL.
 # Godot: -Godot path, else $env:GODOT, else godot.exe on PATH. Close the editor first.
 param(
-    [ValidateSet("dense", "flecs")][string]$Backend = "flecs",
     [string]$Godot = $env:GODOT,
     [int]$TimeoutSeconds = 90
 )
 $ErrorActionPreference = "Stop"
 Push-Location $PSScriptRoot
 try {
-    & "$PSScriptRoot\build-windows.ps1" -Backend $Backend   # also imports MSVC into this process
+    & "$PSScriptRoot\build-windows.ps1"   # also imports MSVC into this process
 
     # Native core checks. Never pass /DNDEBUG: the asserts carry side effects.
-    $extra = @()
-    if ($Backend -eq "flecs") { $extra = @("/DSIM_FLECS", "/Ithird_party/flecs/distr", "build/flecs.obj", "ws2_32.lib") }
     $kernels = @(Get-ChildItem src/builtin_systems.cpp, systems/*.cpp -ErrorAction SilentlyContinue | Resolve-Path -Relative)
-    & cl.exe /nologo /O2 /fp:strict /MT /W3 /EHsc /std:c++17 /Isrc tests/core.cpp @kernels /Fobuild\ /Febuild/core.exe @extra
+    & cl.exe /nologo /O2 /fp:strict /MT /W3 /EHsc /std:c++17 /Isrc tests/core.cpp @kernels /Fobuild\ /Febuild/core.exe
     if ($LASTEXITCODE -ne 0) { throw "Native test build failed" }
     & .\build\core.exe
     if ($LASTEXITCODE -ne 0) { throw "Native core tests failed" }
@@ -52,13 +49,12 @@ try {
 
     $null = Invoke-Godot "import" @("--import")
     $suite = Invoke-Godot "suite" @("--script", "test.gd")
-    Assert-Line $suite "^Storage: $Backend$" "Storage: $Backend"
     Assert-Line $suite '^RESULT .* checks, 0 failures' "RESULT ... 0 failures"
     $demo = Invoke-Godot "demo" @("--", "--smoke")
     Assert-Line $demo '^DEMO OK' "DEMO OK"
     $perf = Invoke-Godot "perf" @("--script", "benchmark.gd")
     Assert-Line $perf 'script 10k' "benchmark output"
-    Write-Host "Windows ${Backend}: all checks passed"
+    Write-Host "Windows: all checks passed"
 } finally {
     Pop-Location
 }

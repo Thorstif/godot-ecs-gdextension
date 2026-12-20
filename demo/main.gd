@@ -81,7 +81,7 @@ func _action(i: int) -> void:
 				isolation = str(JavaScriptBridge.eval("String(globalThis.crossOriginIsolated)"))
 			var target_file := "web-build.txt" if OS.has_feature("web") else "build.txt"
 			var info := FileAccess.get_file_as_string("res://addons/sim_ecs/" + target_file).strip_edges()
-			results.text = "%s    %s    %s    coi=%s" % [parity,info,world.backend(),isolation]
+			results.text = "%s    %s    coi=%s" % [parity,info,isolation]
 			print(results.text)
 	_labels()
 

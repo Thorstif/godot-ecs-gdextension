@@ -12,4 +12,3 @@
 *.dylib binary
 *.wasm binary
 # Vendored sources stay byte-exact so SHA256SUMS verifies on every platform.
-third_party/** -text

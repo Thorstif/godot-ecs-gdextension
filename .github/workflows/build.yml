@@ -5,10 +5,6 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [dense, flecs]
     steps:
       # actions/checkout initializes a SHA-1 repository and cannot fetch from
       # this SHA-256 repository, so check out the commit with plain git.
@@ -21,8 +17,6 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
           git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - name: Verify vendored Flecs
-        run: sha256sum -c third_party/flecs/SHA256SUMS
       - name: Install stock editor
         run: |
           curl -fLsS -o editor.zip https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip
@@ -30,10 +24,10 @@ jobs:
           chmod +x Godot_v4.7.2-stable_linux.x86_64
           echo "GODOT=$PWD/Godot_v4.7.2-stable_linux.x86_64" >> "$GITHUB_ENV"
       - name: Desktop integration and core tests
-        run: bash test.sh ${{ matrix.backend }}
+        run: bash test.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.backend }}
+          name: linux
           include-hidden-files: true
           path: |
             demo/
@@ -42,10 +36,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y g++-mingw-w64-x86-64-posix
-          CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix bash build.sh windows ${{ matrix.backend }}
+          CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix bash build.sh windows
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-mingw-${{ matrix.backend }}
+          name: windows-mingw
           path: demo/
           include-hidden-files: true
       - name: Install Emscripten and web templates
@@ -60,22 +54,18 @@ jobs:
       - name: Export stock single-threaded extension preset
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
-          bash web.sh ${{ matrix.backend }}
+          bash web.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: web-${{ matrix.backend }}
+          name: web
           path: build/web/
       - name: Chromium smoke test
         run: |
           python3 -m pip install playwright
           python3 -m playwright install --with-deps chromium
-          python3 tests/browser.py ${{ matrix.backend }}
+          python3 tests/browser.py
   windows:
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [dense, flecs]
     defaults:
       run:
         shell: pwsh
@@ -91,12 +81,6 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
           git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - name: Verify vendored Flecs
-        run: |
-          Get-Content third_party/flecs/SHA256SUMS | ForEach-Object {
-            $hash, $path = $_ -split '\s+', 2
-            if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $path" }
-          }
       - name: Install stock editor
         run: |
           Invoke-WebRequest -Uri https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_win64.exe.zip -OutFile editor.zip
@@ -104,16 +88,16 @@ jobs:
           $exe = Get-ChildItem "$env:RUNNER_TEMP/godot" -Recurse -Filter 'Godot_v4.7.2-stable_win64.exe' | Select-Object -First 1
           "GODOT=$($exe.FullName)" >> $env:GITHUB_ENV
       - name: MSVC build, native and Godot tests
-        run: ./test-windows.ps1 -Backend ${{ matrix.backend }} -TimeoutSeconds 300
+        run: ./test-windows.ps1 -TimeoutSeconds 300
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-msvc-${{ matrix.backend }}
+          name: windows-msvc
           path: |
             demo/addons/sim_ecs/
             build/*.log
-  # Publish the tested web exports for phone qualification (design section 09).
-  # Flecs at the site root, dense under /dense/. GitHub Pages serves HTTPS with
+  # Publish the tested web export for phone qualification (design section 09).
+  # GitHub Pages serves HTTPS with
   # application/wasm but cannot send COOP/COEP, so this is the non-isolated case.
   # One-time setup: Settings > Pages > Source: GitHub Actions.
   pages:
@@ -132,16 +116,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: web-flecs
+          name: web
           path: site
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-dense
-          path: site/dense
       - name: Check site
         run: |
-          test -s site/index.html && test -s site/dense/index.html
-          ls -la site site/dense
+          test -s site/index.html
+          ls -la site
       # Name the artifact per attempt: re-running a failed deploy otherwise
       # leaves two "github-pages" artifacts and deploy-pages refuses both.
       - uses: actions/upload-pages-artifact@v3

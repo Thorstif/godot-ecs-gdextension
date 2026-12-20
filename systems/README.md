@@ -1,6 +1,6 @@
 # Project kernels
 
-Every `.cpp` file in this folder is compiled into the Sim ECS library together with `src/`. Put your game's native systems here, then rebuild (`./build-windows.ps1`, `bash build.sh linux`, `bash web.sh flecs`). The bridge and the GDScript facade do not change.
+Every `.cpp` file in this folder is compiled into the Sim ECS library together with `src/`. Put your game's native systems here, then rebuild (`./build-windows.ps1`, `bash build.sh linux`, `bash web.sh`). The bridge and the GDScript facade do not change.
 
 A kernel is a captureless function over the rows of one matching table. Register it with a static `sim::Registrar`:
 

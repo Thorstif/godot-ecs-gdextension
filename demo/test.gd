@@ -49,7 +49,6 @@ func observe(b,_delta):
 
 func test_all():
 	w = World.new()
-	print("Storage: ",w.backend())
 	var parity := Parity.run()
 	print(parity)
 	check(parity.begins_with("PASS"),"parity")
