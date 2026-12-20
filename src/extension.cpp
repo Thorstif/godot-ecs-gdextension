@@ -169,10 +169,10 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     if(argc<1 || variant_get_type(args[0])!=T(INT)) return reply(-1);
     auto op=integer(args[0]);
     constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,10,1,2,2,4,4,2,2,11,2,6,2,7,2,2,3,3,2,3,1,
-                            2,3,2,4,2,4,1,1,2,4,2};
+                            2,3,2,4,2,4,1,1,2,4,2,2};
     // Trailing non-integer arguments: packed arrays, floats, a Vector3 or a String.
     constexpr int tails[]={0,0,0,0,0,0,1,1,1,1,0,0,1,1,0,1,0,0,0,2,0,0,1,1,2,1,1,4,0,1,0,2,1,0,1,1,0,0,0,
-                           0,0,0,1,0,0,0,0,0,1,0};
+                           0,0,0,1,0,0,0,0,0,1,0,0};
     constexpr int ops=int(sizeof(counts)/sizeof(counts[0]));
     static_assert(sizeof(tails)==sizeof(counts),"one tail count per opcode");
     if(op<0 || op>=ops || argc!=counts[op]) return reply(-1);
@@ -447,6 +447,14 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             return reply(1);
         }
         case 46: inst.commands.discard(); return reply(1);
+        case 50: {
+            // Preflight before either command log replays: 1 ok, 0 over the limit,
+            // -1 if the script's spawns (a[1]) plus the kernels' exceed capacity.
+            auto &cs=inst.commands;
+            if(cs.overflowed()) return reply(0);
+            if(a[1]<0 || cs.spawns()+size_t(a[1])>size_t(world.remaining())) return reply(-1);
+            return reply(1);
+        }
         case 47: {
             auto &cs=inst.commands;
             if(a[1]<0 || a[1]>=int64_t(cs.channels.size())) return reply(-1);
@@ -529,13 +537,10 @@ void destroy(void*,void *p){delete static_cast<Instance*>(p);}
 // there, including a registry left empty because constructors never ran.
 void report_kernels(){
     auto &r=Registry::get();
-    static const char *reasons[]={"","is registered more than once, so every definition is disabled",
-        "declares more than 64 parameters","does not fit in the registry (256 kernels)","has an empty name",
-        "is longer than 127 bytes"};
     for(int i=0;i<r.problems();++i){
         char text[256];
         std::snprintf(text,sizeof(text),"Sim ECS: native kernel '%s' %s.",
-            r.problem_name(i) ? r.problem_name(i) : "",reasons[r.problem(i)]);
+            r.problem_name(i) ? r.problem_name(i) : "",problem_text(r.problem(i)));
         print_error(text,"sim_ecs_init",__FILE__,__LINE__,false);
     }
     if(r.size()==0)

@@ -222,14 +222,14 @@ for at in hits.at:
 ```
 
 - fire shoots the prefab along each entity's velocity every interval seconds. The shot's position and velocity come from the shooter; the prefab supplies the rest.
-- hit makes each projectile strike the nearest entity of another team within the radius, using a grid keyed by team. It subtracts damage from the target's health, emits the projectile's position and destroys the projectile. Hits from one step all land before die checks health, in the next step.
+- hit makes each projectile strike the nearest entity of another team within the radius, using a grid over the same position kind keyed by the projectiles' team column (add_hits checks both). It subtracts damage from the target's health, emits the projectile's position and destroys the projectile. Hits from one step all land before die checks health, in the next step.
 - die destroys entities with health at or below zero and emits their position. expire counts a lifetime down and destroys at zero.
 - A command on an entity that has died, or that lacks the field, by the time it applies is skipped. Two shots may hit the same ship, and both may kill it.
 - Commands apply only after the step's systems, so systems in the same step still see the old world.
 - Events stay readable until the next step completes, including from script systems in that step. event_count(key) returns just the row count.
-- native_command_limit (default 1,000,000, set before freeze) bounds the commands and event rows per step. Going over it, or running out of entity capacity, fails the step and discards its native commands.
+- native_command_limit (default 1,000,000, set before freeze) bounds the commands and event rows per step. At the end of a step, both the script command log and the native one are checked before either applies: going over the limit, or lacking capacity for both logs' spawns, fails the step with nothing applied, no tickets resolved and the previous step's events kept. The capacity check does not count slots that the same step's destroys free.
 - Your own kernels take a last Commands<...> argument; see systems/README.md. Pass one entry per command slot to add_native_system: a prefab and its columns for a Spawn slot, a channel for an Event, a tag column for a Tag and a value column for a Field.
-- 1024 spawns and 1024 destroys per step from native kernels, at 10,240 entities, take about 80 us per step on Windows x64, including movement. The same churn from script takes about 145 us with spawn_many and destroy_many, and 13 ms per entity.
+- 1024 spawns and 1024 destroys per step from native kernels, at 10,240 entities, take about 80 us per step on Windows x64, including movement. The same churn from script takes about 145 us with spawn_many and destroy_many, and about 13 ms with one command per entity.
 
 ## Script systems
 
@@ -283,7 +283,7 @@ Every push to main that passes CI publishes the web export to GitHub Pages at ht
 
 ## Scope and release status
 
-The current build passed all 149 Godot checks on Windows x64 (MSVC), and CI runs the full suite on Linux x86-64 and both numerical fixtures in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the earlier Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities; the dense-only web build has not been rechecked on a phone. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a debug inspector, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
+The current build passed all 166 Godot checks on Windows x64 (MSVC), and CI runs the full suite on Linux x86-64 and both numerical fixtures in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the earlier Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities; the dense-only web build has not been rechecked on a phone. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a debug inspector, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
 
 See VALIDATION.txt for recorded local results.
 

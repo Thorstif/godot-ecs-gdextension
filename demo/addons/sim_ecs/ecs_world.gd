@@ -7,9 +7,13 @@ enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9
 	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD, TRANSFORMS_EX, KERNEL_GRIDS, GRID_DEFINE,
 	GRID_BUILD, GRID_QUERY, GRID_TAKE, RESOURCE_DEFINE, RESOURCE_GET, RESOURCE_SET, KERNEL_RESOURCES, KERNEL_RESOURCE,
 	VISIBLE, COMMAND_SLOTS, COMMAND_SLOT, PREFAB_DEFINE, PREFAB_VALUE, CHANNEL_DEFINE, SLOT_BIND, COMMANDS_APPLY,
-	COMMANDS_DISCARD, EVENT_ROWS, EVENT_COLUMN, COMMAND_LIMIT }
+	COMMANDS_DISCARD, EVENT_ROWS, EVENT_COLUMN, COMMAND_LIMIT, COMMANDS_CHECK }
 enum { SPAWN_SLOT = 1, EVENT_SLOT, TAG_SLOT, FIELD_SLOT }
 const NEARBY_OPTIONS := ["limit", "key", "other_key"]
+# Built-in grid kernels and the position kind their grid must index.
+const GRID_KERNELS := {"separate_vec2": VEC2_F32, "separate_vec3": VEC3_F32, "hit_vec2": VEC2_F32,
+	"hit_vec3": VEC3_F32}
+const MAX_BOUND_SLOTS := 65535
 const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "alpha", "cull", "cull_margin"]
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
 const WIDTH := [0, 4, 8, 4, 8, 12]
@@ -35,6 +39,7 @@ var _resources := {} # Resource key -> native resource index.
 var _resource_kinds := {}
 var _prefabs := {} # Prefab key -> [native index, mask].
 var _channels := {} # Event channel key -> [native index, field names, kinds].
+var _bound_slots := 0 # Native command slots bound so far.
 var _order := []
 var _pending := []
 var _queued := 0 # Entity operations in _pending, counted against command_limit.
@@ -70,6 +75,7 @@ func close() -> void:
 	_resource_kinds.clear()
 	_prefabs.clear()
 	_channels.clear()
+	_bound_slots = 0
 	_order.clear()
 	_events.clear()
 	_outbox.clear()
@@ -277,15 +283,6 @@ func populate(keys: Array, n: int) -> Error:
 ##   facing:   2D: F32 angle in radians or VEC2_F32 direction (0 faces +X).
 ##             3D: VEC3_F32 direction that the mesh's -Z axis turns toward.
 ##   scale:    F32 uniform scale.
-## MultiMesh buffer for every row with key (VEC2_F32 or VEC3_F32): 8 floats per
-## row in 2D, 12 in 3D. Rows lacking an option's column are skipped. Options:
-##   previous: column of key's type holding last tick's value. The drawn position
-##             is previous + (key - previous) * alpha.
-##   alpha:    0 to 1, default 1. Pass Engine.get_physics_interpolation_fraction()
-##             from _process to draw between physics ticks.
-##   facing:   2D: F32 angle in radians or VEC2_F32 direction (0 faces +X).
-##             3D: VEC3_F32 direction that the mesh's -Z axis turns toward.
-##   scale:    F32 uniform scale.
 ##   cull:     keep only rows whose drawn position is inside: a Rect2 (2D), an
 ##             AABB (3D) or an Array of Planes with outward normals, such as
 ##             view_planes_2d() or view_planes_3d(). The result then holds only
@@ -438,7 +435,10 @@ func _has(sorted: PackedInt64Array, id: int) -> bool:
 	return i < sorted.size() and sorted[i] == id
 
 # Validates the whole log against a shadow of entity masks, then replays it.
-func _commit() -> Error:
+# Validates the whole script log before replaying any of it. With native, the
+# kernels' log is checked too (limit, and spawn capacity for both logs), so a
+# failure leaves both unapplied.
+func _commit(native := false) -> Error:
 	var shadow := {}
 	var spawns := 0
 	var born := [] # spawn_many commands seen so far.
@@ -481,7 +481,11 @@ func _commit() -> Error:
 			"set":
 				if (m & bits) != bits:
 					return _fail("Write to absent component")
-	if spawns > _db.op(Op.REMAINING):
+	if native:
+		match _db.op(Op.COMMANDS_CHECK, spawns):
+			0: return _fail("Native command limit reached (%d commands and events per step)" % native_command_limit)
+			-1: return _fail("Insufficient spawn capacity for this step's commands")
+	elif spawns > _db.op(Op.REMAINING):
 		return _fail("Insufficient spawn capacity")
 	for cmd in _pending:
 		match cmd[0]:
@@ -595,6 +599,13 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 	for j in grids.size():
 		if not _grids.has(grids[j]):
 			return _fail("Unknown grid: %s" % grids[j])
+		var want: int = GRID_KERNELS.get(String(kernel), -1)
+		if want >= 0 and _kinds[_systems[grids[j]].cols[0]] != want:
+			return _fail("%s needs a grid over a %s column" % [kernel, SUFFIX[want]])
+		# Hit kernels tell teams apart by the grid key, so it must be their team column.
+		var grid_cols: Array = _systems[grids[j]].cols
+		if String(kernel).begins_with("hit_") and (grid_cols.size() != 2 or grid_cols[1] != columns[2]):
+			return _fail("%s needs a grid keyed by %s" % [kernel, columns[2]])
 		grid_code |= _grids[grids[j]] << (8 * j)
 		if grids[j] not in order:
 			order.append(grids[j])
@@ -608,9 +619,6 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		if not _resources.has(key) or _resource_kinds[key] != (term & 255) or resources.count(key) != 1:
 			return _fail("%s resource %d needs a distinct %s resource" % [kernel, j, SUFFIX.get(term & 255, str(term & 255))])
 		resource_code |= _resources[key] << (6 * j)
-	var command_code := _bind_commands(id, kernel, commands)
-	if command_code < 0:
-		return ERR_INVALID_DATA
 	var reads := []
 	var writes := []
 	var code := terms << 48
@@ -624,6 +632,12 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		else:
 			reads.append(key)
 		code |= _fields[key] << (6 * j)
+	# Command slots are the only native state a system allocates, so bind them last.
+	if not _can_register(label, reads, writes, required, excluded):
+		return ERR_INVALID_DATA
+	var command_code := _bind_commands(id, kernel, commands)
+	if command_code < 0:
+		return ERR_INVALID_DATA
 	var status := _register(label, reads, writes, Callable(), required, excluded, order, true)
 	if status == OK:
 		_systems[label].merge({"kernel": id, "fields": code, "grids": grid_code, "resources": resource_code,
@@ -639,7 +653,7 @@ func _bind_commands(id: int, kernel: StringName, commands: Array) -> int:
 	if commands.size() != slots:
 		_fail("%s expects %d command slots, got %d" % [kernel, slots, commands.size()])
 		return -1
-	var base := 0
+	var bindings := []
 	for j in slots:
 		var code: int = _db.op(Op.COMMAND_SLOT, id, j)
 		var kind := code & 15
@@ -658,7 +672,7 @@ func _bind_commands(id: int, kernel: StringName, commands: Array) -> int:
 					for t in n:
 						var key = parts[t + 1]
 						var want := (code >> (8 + 3 * t)) & 7
-						if _kinds.get(key, -1) != want or parts.count(key) != 1 or (_prefabs[parts[0]][1] & (1 << _fields[key])) == 0:
+						if _kinds.get(key, -1) != want or parts.slice(1).count(key) != 1 or (_prefabs[parts[0]][1] & (1 << _fields[key])) == 0:
 							ok = false
 							break
 						fields |= _fields[key] << (6 * t)
@@ -687,12 +701,19 @@ func _bind_commands(id: int, kernel: StringName, commands: Array) -> int:
 					_fail("%s command %d needs a %s column" % [kernel, j, SUFFIX.get((code >> 8) & 7, "int")])
 		if not ok:
 			return -1
-		var slot: int = _db.op(Op.SLOT_BIND, kind, target, fields)
+		bindings.append([kind, target, fields])
+	if _bound_slots + slots > MAX_BOUND_SLOTS:
+		_fail("Too many command slots")
+		return -1
+	var base := 0
+	for j in slots:
+		var slot: int = _db.op(Op.SLOT_BIND, bindings[j][0], bindings[j][1], bindings[j][2])
 		if slot < 0:
-			_fail("Too many command slots")
+			_fail("Unexpected command slot failure")
 			return -1
 		if j == 0:
 			base = slot
+	_bound_slots += slots
 	return base | (slots << 32)
 
 ## Defines a prefab that native kernels can spawn: data maps each component to
@@ -764,6 +785,8 @@ func event_count(key: StringName) -> int:
 func define_resource(key: StringName, kind: int, value: Variant = null) -> Error:
 	if _frozen or not _db or key.is_empty() or kind < I32 or kind > VEC3_F32:
 		return _fail("Invalid resource definition or world already frozen")
+	if value != null and not _valid_kind(kind, value):
+		return _fail("Resource %s needs a %s value" % [key, ["", "I32", "I64", "F32", "Vector2", "Vector3"][kind]])
 	if _resources.has(key):
 		if _resource_kinds[key] != kind:
 			return _fail("Conflicting resource type: %s" % key)
@@ -829,6 +852,10 @@ func add_hits(label: StringName, pos: StringName, damage: StringName, team: Stri
 		after: Array = []) -> Error:
 	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32]:
 		return _fail("Hits require a VEC2_F32 or VEC3_F32 position")
+	var targets: Dictionary = _systems.get(grid, {})
+	if not targets.has("grid") or targets.cols.size() != 2 or targets.cols[1] != team \
+			or _kinds[targets.cols[0]] != _kinds[pos]:
+		return _fail("Hits need a grid over a %s column keyed by %s" % [SUFFIX[_kinds[pos]], team])
 	return add_native_system(label, "hit_" + SUFFIX[_kinds[pos]], [pos, damage, team], required, excluded,
 		after, PackedFloat32Array([radius]), [grid], [], [health, event])
 
@@ -857,7 +884,7 @@ func add_grid(label: StringName, pos: StringName, cell: float, required: Array =
 	if not is_finite(cell) or cell <= 0:
 		return _fail("Grid cell size must be positive")
 	var keys := [pos] if key.is_empty() else [pos, key]
-	if _unknown(required + excluded):
+	if _unknown(required + excluded) or not _can_register(label, keys, [], required, excluded):
 		return _fail("Invalid grid definition")
 	var index: int = _db.op(Op.GRID_DEFINE, _fields[pos], _fields[key] if not key.is_empty() else -1,
 		_mask(required + keys), _mask(excluded), cell)
@@ -926,16 +953,27 @@ func add_orbit(label: StringName, pos: StringName, velocity: StringName,
 		return _fail("Orbit requires matching floating-point columns")
 	return add_native_system(label, "orbit_" + SUFFIX[_kinds[pos]], [pos, velocity], required, excluded, after)
 
-func _register(label: StringName, reads: Array, writes: Array, callback: Callable,
-		required: Array, excluded: Array, after: Array, native: bool) -> Error:
+# Whether _register would accept this system, without registering it.
+func _can_register(label: StringName, reads: Array, writes: Array, required: Array, excluded: Array) -> bool:
 	var columns := reads + writes
 	var m := _mask(columns + required)
 	var ex := _mask(excluded)
 	if not _db or _frozen or label.is_empty() or _systems.has(label) or m < 0 or ex < 0 or (m & ex):
-		return _fail("Invalid system definition")
+		_fail("Invalid system definition")
+		return false
 	for key in columns:
 		if columns.count(key) != 1 or _kinds[key] == TAG:
-			return _fail("Columns must be distinct values")
+			_fail("Columns must be distinct values")
+			return false
+	return true
+
+func _register(label: StringName, reads: Array, writes: Array, callback: Callable,
+		required: Array, excluded: Array, after: Array, native: bool) -> Error:
+	if not _can_register(label, reads, writes, required, excluded):
+		return ERR_INVALID_DATA
+	var columns := reads + writes
+	var m := _mask(columns + required)
+	var ex := _mask(excluded)
 	_systems[label] = {"label": label, "cols": columns, "writes": writes.duplicate(),
 		"callback": callback, "mask": m, "ex": ex, "after": after.duplicate(), "native": native}
 	return OK
@@ -1040,7 +1078,7 @@ func step(dt: float) -> Error:
 			_error = String(sys.label) + ": " + _error
 			break
 	if not _fault:
-		_commit()
+		_commit(true)
 	# Native commands apply after the script log, in the order kernels recorded them.
 	if not _fault:
 		match _db.op(Op.COMMANDS_APPLY):

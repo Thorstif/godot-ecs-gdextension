@@ -177,6 +177,17 @@ static void natives(){
     Registrar too_long{over_limit.c_str(),[](Rows<Write<float>> rows,float,Params){(void)rows;}};
     assert(fits.id>=0 && r.find(at_limit.c_str())==fits.id);
     assert(too_long.id==-1 && r.problem_of(over_limit.c_str())==LONG_NAME);
+    // Too many grids, or grids without a Grids argument, are refused as well.
+    Registrar crowded{"test_crowded",[](Rows<Read<float>>,float,Params,Grids){},0,MAX_KERNEL_GRIDS+1};
+    Registrar gridless{"test_gridless",[](Rows<Read<float>>,float,Params){},0,1};
+    assert(crowded.id==-1 && r.problem_of("test_crowded")==BAD_GRIDS);
+    assert(gridless.id==-1 && r.problem_of("test_gridless")==BAD_GRIDS);
+    // Every problem has report text of its own; anything else gets the fallback.
+    for(int a=1;a<PROBLEM_COUNT;++a){
+        assert(std::strcmp(problem_text(a),problem_text(NO_PROBLEM))!=0);
+        for(int b=1;b<a;++b) assert(std::strcmp(problem_text(a),problem_text(b))!=0);
+    }
+    assert(std::strcmp(problem_text(PROBLEM_COUNT),problem_text(-1))==0);
     World scratch;
     int x=scratch.define(F32);
     scratch.spawn(bit(x));

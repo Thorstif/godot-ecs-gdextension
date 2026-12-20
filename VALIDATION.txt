@@ -45,26 +45,26 @@ Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
 PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=true
 Passing isolation modes [False, True]
 
-Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage, spatial grids, world resources, transform culling, native commands and events
+Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage, spatial grids, world resources, transform culling, native commands and events, review fixes
 Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling, commands
 PASS  93,750  /  9fc5bab7
-RESULT 149 checks, 0 failures
-PASS  93,750  /  9fc5bab7    8107277ba6/windows    coi=n/a
+RESULT 166 checks, 0 failures
+PASS  93,750  /  9fc5bab7    84d38694ed/windows    coi=n/a
 DEMO OK
-native 10k Vector2, step only: p50 8 us  p95 9 us  callbacks 0
-script 10k Vector2, step only: p50 586 us  p95 601 us  callbacks 20
-churn 1024 of 10k, per-entity: p50 13162 us  p95 13434 us
-churn 1024 of 10k, bulk: p50 144 us  p95 149 us
-churn 1024 of 10k, native commands: p50 78 us  p95 82 us
-grid 10k, rebuild: p50 146 us  p95 149 us  neighbours 8.3
-grid 10k, rebuild + separate: p50 1658 us  p95 1685 us  neighbours 8.3
-grid 50k, rebuild: p50 760 us  p95 789 us  neighbours 8.0
-grid 50k, rebuild + separate: p50 10135 us  p95 10255 us  neighbours 8.2
-transforms 50k, all: p50 925 us  p95 1105 us  rows 50000
-transforms 50k, culled to view: p50 801 us  p95 1000 us  rows 12637
+native 10k Vector2, step only: p50 8 us  p95 8 us  callbacks 0
+script 10k Vector2, step only: p50 580 us  p95 594 us  callbacks 20
+churn 1024 of 10k, per-entity: p50 13151 us  p95 13420 us
+churn 1024 of 10k, bulk: p50 149 us  p95 155 us
+churn 1024 of 10k, native commands: p50 79 us  p95 80 us
+grid 10k, rebuild: p50 152 us  p95 156 us  neighbours 8.3
+grid 10k, rebuild + separate: p50 1655 us  p95 1667 us  neighbours 8.3
+grid 50k, rebuild: p50 848 us  p95 858 us  neighbours 8.0
+grid 50k, rebuild + separate: p50 10183 us  p95 10245 us  neighbours 8.2
+transforms 50k, all: p50 972 us  p95 1160 us  rows 50000
+transforms 50k, culled to view: p50 826 us  p95 1020 us  rows 12637
 Grid queries are checked against a full scan for 800 random 2D and 3D queries in tests/core.cpp.
 The demo smoke run fails if view culling draws fewer than half the entities, which would mean inverted planes. Demo captures at 1280x720 show all 10000 drawn in 2D and 3D.
-Native commands: tests/core.cpp checks binding, replay order, skipped commands on dead entities, wrapping integer adds, the record limit and the fire, hit, die and expire kernels; demo/test.gd runs a two-ship fight to a kill.
+Native commands: tests/core.cpp checks binding, replay order, skipped commands on dead entities, wrapping integer adds, the record limit and the fire, hit, die and expire kernels; demo/test.gd runs a two-ship fight to a kill. Regression checks from an external review cover failed steps applying neither command log, hit grid validation, side-effect-free failed definitions, prefab names, released batch outputs and a report text for every kernel registration problem.
 
 Physical iPhone | GitHub Pages, ordinary HTTPS (no COOP/COEP) | 2026-12-20
 Build 68b7ce469a/web_dlink_nothreads_release (flecs), commit 4699460

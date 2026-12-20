@@ -69,7 +69,7 @@ world.add_native_system(&"crowding", &"count_near_vec2", [&"crowd", &"position"]
 - `near(point, radius, fn)` takes a `Vec2` or `Vec3` and calls `fn(const sim::Neighbor &)` for every grid entry within the radius, the boundary included. A `Neighbor` holds the entity token `id`, its position `p` (a `Vec3`; z is 0 in a 2D grid), the grid's `key` column (0 without one) and the squared distance `d2`. The entity itself is among the hits when it is in the grid.
 - The order of hits is fixed for a given world history, so sums over neighbours are deterministic. It is not sorted by distance.
 - Hits come from the grid's last rebuild. A bound grid rebuilds before the kernel runs in every step.
-- `run_native` refuses a binding with the wrong number of grids or a grid that has never been built.
+- `run_native` refuses a binding with the wrong number of grids or a grid that has never been built. It does not know which dimension or key a kernel expects: a `Vec2` query of a 3D grid searches the plane z = 0, and an unkeyed grid reports key 0. The facade checks the grid's dimension for the built-in separate and hit kernels, and the hit kernels also require a grid keyed by their team column; a custom kernel can check `dim()` itself.
 
 ## Kernels that use world resources
 

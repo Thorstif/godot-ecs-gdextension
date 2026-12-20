@@ -82,7 +82,21 @@ constexpr size_t MAX_NAME = 127; // UTF-8 bytes; the bridge looks names up in a 
 constexpr int MAX_KERNEL_GRIDS = 4;
 
 // Why a registration failed. A duplicate name disables every kernel with that name.
-enum Problem { NO_PROBLEM, DUPLICATE_NAME, BAD_PARAMS, REGISTRY_FULL, EMPTY_NAME, LONG_NAME, BAD_GRIDS };
+enum Problem { NO_PROBLEM, DUPLICATE_NAME, BAD_PARAMS, REGISTRY_FULL, EMPTY_NAME, LONG_NAME, BAD_GRIDS, PROBLEM_COUNT };
+
+// Completes "native kernel '<name>' ..." in load-time reports. Every Problem has
+// its own text; anything else gets a generic one.
+inline const char *problem_text(int problem) {
+    switch (problem) {
+    case DUPLICATE_NAME: return "is registered more than once, so every definition is disabled";
+    case BAD_PARAMS: return "declares more than 64 parameters";
+    case REGISTRY_FULL: return "does not fit in the registry (256 kernels)";
+    case EMPTY_NAME: return "has an empty name";
+    case LONG_NAME: return "is longer than 127 bytes";
+    case BAD_GRIDS: return "declares an invalid grid count (up to 4, and only with a Grids argument)";
+    default: return "was rejected";
+    }
+}
 
 struct Term { int kind; bool write; };
 

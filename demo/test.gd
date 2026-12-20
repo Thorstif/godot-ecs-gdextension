@@ -147,6 +147,7 @@ func test_all():
 	test_resources()
 	test_culling()
 	test_commands()
+	test_review_fixes()
 
 func test_native_kernels():
 	w = World.new()
@@ -456,3 +457,80 @@ func test_commands():
 	check(w.step(0.1) != OK and w.last_error().contains("Native command limit") and w.count(["shot"]) == 0,"native command limit")
 	w.close()
 
+func test_review_fixes():
+	# A failed step applies neither command log: the script's spawn stays queued
+	# and unresolved when the kernels' destroys exceed the limit.
+	var tickets := []
+	w = World.new()
+	w.native_command_limit = 1
+	w.define_value("life", World.F32)
+	w.define_value("marker", World.TAG)
+	w.add_batch_system("queue", [], [], func(_batch, _dt):
+		tickets.append(w.spawn({"marker": true}))
+		return OK, ["life"])
+	w.add_expire("expire", "life")
+	w.freeze()
+	w.populate(["life"], 2)
+	check(w.step(1.0) != OK and w.last_error().contains("Native command limit") and w.tick == 0 and w.count(["marker"]) == 0 and w.count(["life"]) == 2 and not w.alive(w.resolve(tickets[0])),"failed step applies neither command log")
+	w.close()
+	# Events from the last good step survive a failed one.
+	w = World.new()
+	w.native_command_limit = 2
+	w.define_value("p", World.VEC2_F32)
+	w.define_value("health", World.F32)
+	w.define_event("deaths", {"at": World.VEC2_F32})
+	w.add_deaths("die", "health", "p", "deaths")
+	w.freeze()
+	w.spawn({"p": Vector2(1, 0), "health": 0.0})
+	check(w.step(0.1) == OK and w.event_count("deaths") == 1,"death within the limit")
+	for i in 2:
+		w.spawn({"p": Vector2(i, 1), "health": 0.0})
+	check(w.step(0.1) != OK and w.events("deaths").at == PackedVector2Array([Vector2(1, 0)]) and w.count(["health"]) == 2,"failed step keeps the last events")
+	w.close()
+	# Hit grids must share the position kind and be keyed by the team column.
+	battle_world()
+	w.define_value("q", World.VEC3_F32)
+	w.define_value("side", World.I32)
+	w.add_grid("plain", "p", 2.0, ["health"])
+	w.add_grid("sided", "p", 2.0, ["health"], [], [], "side")
+	w.add_grid("deep", "q", 2.0, ["health"], [], [], "team")
+	check(w.add_hits("bad", "p", "damage", "team", "plain", "health", "hits", 1.0) != OK and w.last_error().contains("keyed by team"),"hits refuse an unkeyed grid")
+	check(w.add_hits("bad", "p", "damage", "team", "sided", "health", "hits", 1.0) != OK and w.add_hits("bad", "p", "damage", "team", "deep", "health", "hits", 1.0) != OK,"hits refuse another key or dimension")
+	check(w.add_native_system("bad", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([1, 1]), ["deep"]) != OK and w.last_error().contains("vec2 column"),"separate refuses a 3D grid")
+	check(w.add_native_system("sep", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([1, 1]), ["plain"]) == OK,"separate accepts an unkeyed grid")
+	check(w.add_native_system("bad", "hit_vec2", ["p", "damage", "team"], ["shot"], [], [], PackedFloat32Array([1]), ["plain"], [], ["health", "hits"]) != OK and w.last_error().contains("keyed by team") and w.add_native_system("bad", "hit_vec2", ["p", "damage", "team"], ["shot"], [], [], PackedFloat32Array([1]), ["sided"], [], ["health", "hits"]) != OK,"direct hit binding needs a team-keyed grid")
+	w.add_grid("targets", "p", 2.0, ["health"], [], [], "team")
+	check(w.add_hits("hit", "p", "damage", "team", "targets", "health", "hits", 1.0, ["shot"]) == OK,"hits accept a team-keyed grid")
+	w.freeze()
+	w.spawn({"p": Vector2.ZERO, "health": 10.0, "team": 1})
+	w.spawn({"p": Vector2.ZERO, "damage": 3.0, "team": 1, "shot": true})
+	check(w.step(0.1) == OK and w.column("health") == PackedFloat32Array([10.0]) and w.event_count("hits") == 0,"no friendly fire on team 1")
+	w.close()
+	# Failed definitions leave no trace and use no capacity.
+	w = World.new()
+	w.define_value("p", World.VEC2_F32)
+	w.define_value("v", World.VEC2_F32)
+	w.define_value("cooldown", World.F32)
+	check(w.define_resource("score", World.I32, "invalid") != OK and w.get_resource("score") == null,"invalid resource value defines nothing")
+	check(w.define_resource("score", World.I32, 3) == OK and w.get_resource("score") == 3,"resource retry")
+	var refused := 0
+	for i in 16:
+		refused += int(w.add_grid("", "p", 1.0) != OK)
+	check(refused == 16 and w.add_grid("valid", "p", 1.0) == OK,"refused grids use no capacity")
+	# A prefab may share a name with a column it sets; columns stay distinct.
+	check(w.define_prefab("p", {"p": null, "v": null}) == OK and w.add_fire("fire", "cooldown", "p", "v", "p", 1.0, 1.0) == OK,"prefab named like its column")
+	check(w.add_native_system("again", "fire_vec2", ["cooldown", "p", "v"], [], [], [], PackedFloat32Array([1, 1]), [], [], [["p", "p", "p"]]) != OK,"spawn columns still distinct")
+	var slots: int = w._bound_slots
+	check(w.add_fire("fire", "cooldown", "p", "v", "p", 1.0, 1.0) != OK and w._bound_slots == slots,"refused system binds no command slots")
+	w.close()
+	# A batch kept after its step does not pin the system's outputs.
+	var kept := []
+	w = World.new()
+	w.define_value("x", World.F32)
+	w.add_batch_system("keep", [], ["x"], func(batch, _dt):
+		kept.append(batch)
+		return batch.submit("x", batch.column("x")))
+	w.freeze()
+	w.populate(["x"], 1000)
+	check(w.step(0.1) == OK and kept.size() == 2 and kept[0]._staged.is_empty() and w.count(["x"]) == 1000,"expired batches release staged outputs")
+	w.close()

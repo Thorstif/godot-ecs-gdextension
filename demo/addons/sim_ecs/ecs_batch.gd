@@ -44,4 +44,8 @@ func _finish() -> String:
 		_error = "Missing output"
 	_inputs.clear()
 	_ids = PackedInt64Array()
+	# Drop references to the system's shared outputs without clearing them: the
+	# world still needs them, but a batch kept by user code should not pin them.
+	_staged = {}
+	_writes = []
 	return _error
