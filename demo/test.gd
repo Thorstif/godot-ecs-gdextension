@@ -12,6 +12,9 @@ var fail_last := false
 var reached := false
 var tamper_mode := 0
 var tamper_calls := 0
+var bulk_mode := 0
+var bulk_out: PackedInt64Array
+var bulk_old: PackedInt64Array
 
 func check(value: bool, message: String) -> void:
 	checks += 1
@@ -139,6 +142,7 @@ func test_all():
 	w.close()
 	test_native_kernels()
 	test_batch_isolation()
+	test_bulk()
 
 func test_native_kernels():
 	w = World.new()
@@ -216,3 +220,64 @@ func test_batch_isolation():
 	w.close()
 	check(tamper_world(2, 2) == OK and w.alive(w.resolve(ticket)) and ticket != previous and w.resolve(previous) == 0,"foreign ticket does not resolve")
 	w.close()
+
+func test_bulk():
+	w = World.new()
+	w.define_value("x", World.F32)
+	w.define_value("v", World.VEC2_F32)
+	w.define_value("tag", World.TAG)
+	w.freeze()
+	var ids: PackedInt64Array = w.spawn_many({"x": PackedFloat32Array([1,2,3]), "v": PackedVector2Array([Vector2.ONE,Vector2.ONE,Vector2.ONE])}, ["tag"])
+	check(ids.size() == 3 and w.count(["x","v","tag"]) == 3 and w.column("x") == PackedFloat32Array([1,2,3]) and w.alive(ids[2]),"bulk spawn values and tags")
+	var plain: PackedInt64Array = w.spawn_many({}, ["x"], 2)
+	check(plain.size() == 2 and w.count(["x"],["tag"]) == 2 and w.column("x",[],["tag"]) == PackedFloat32Array([0,0]),"bulk spawn with count")
+	check(w.spawn_many({"x": PackedFloat32Array([1]), "v": PackedVector2Array()}).is_empty() and w.last_error().begins_with("Bulk value length") and w.count() == 5,"bulk length mismatch")
+	check(w.spawn_many({"x": [1.0]}).is_empty() and w.spawn_many({"tag": PackedFloat32Array([1])}).is_empty() and w.spawn_many({}, ["nope"], 1).is_empty() and w.spawn_many({}).is_empty() and w.count() == 5,"bulk spawn validation")
+	check(w.destroy_many(PackedInt64Array([ids[0], plain[1], 0])) != OK and w.last_error().ends_with("index 2") and w.count() == 5,"bulk destroy rejects stale ids")
+	check(w.destroy_many(PackedInt64Array([ids[0], plain[1], ids[0]])) == OK and w.count() == 3 and not w.alive(ids[0]),"bulk destroy")
+	w.command_limit = 2
+	var many: PackedInt64Array = w.spawn_many({}, ["x"], 5)
+	check(many.size() == 5 and w.destroy_many(many) == OK and w.count() == 3,"command limit does not cap immediate bulk ops")
+	w.close()
+	var status := bulk_world(0)
+	var tagged: int = w.resolve(bulk_out[1])
+	check(status == OK and bulk_out.size() == 2 and bulk_out[0] < 0 and w.alive(w.resolve(bulk_out[0])) and w.alive(tagged) and not w.alive(bulk_old[0]) and w.column("x",[],["tag"]) == PackedFloat32Array([7]) and w.column("x",["tag"]) == PackedFloat32Array([8]),"deferred bulk replace with ticket edit")
+	w.close()
+	status = bulk_world(1)
+	check(status != OK and w.alive(bulk_old[0]) and w.alive(bulk_old[1]) and w.column("x") == PackedFloat32Array([1,2]),"write after bulk destroy fails preflight")
+	w.close()
+	check(bulk_world(2) == OK and w.count() == 0,"destroy after bulk destroy")
+	w.close()
+	bulk_out = PackedInt64Array()
+	check(bulk_world(3) != OK and bulk_out.size() == 1 and w.count() == 2,"command limit caps bulk ops during a step")
+	w.close()
+
+func bulk_world(mode: int) -> Error:
+	bulk_mode = mode
+	w = World.new()
+	w.define_value("x", World.F32)
+	w.define_value("tag", World.TAG)
+	w.add_batch_system("bulk", [], [], bulk_step, ["x"])
+	w.freeze()
+	bulk_old = w.spawn_many({"x": PackedFloat32Array([1,2])})
+	return w.step(0.1)
+
+func bulk_step(batch, _dt):
+	var ids: PackedInt64Array = batch.ids()
+	if w.destroy_many(ids) != OK:
+		return FAILED
+	match bulk_mode:
+		0:
+			var xs := PackedFloat32Array([7,8])
+			bulk_out = w.spawn_many({"x": xs})
+			xs.fill(0) # The deferred spawn must keep its own copy.
+			w.add(bulk_out[1], "tag")
+		1:
+			w.write(ids[0], "x", 5.0)
+		2:
+			w.destroy(ids[0])
+		3:
+			w.command_limit = 3 # destroy_many already used 2 of these.
+			if w.spawn_many({}, ["x"], 2).is_empty() and w.last_error().begins_with("Command limit"):
+				bulk_out = PackedInt64Array([1])
+	return OK

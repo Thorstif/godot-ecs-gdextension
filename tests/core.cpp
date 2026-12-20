@@ -200,7 +200,31 @@ static void natives(){
     assert(decode_fields(-1,out)==-1 && decode_fields(int64_t(1)<<52,out)==-1 && decode_fields(int64_t(9)<<48,out)==-1);
 }
 
+static void bulk(){
+    World w;
+    int x=w.define(F32), tag=w.define(TAG);
+    Mask m=bit(x)|bit(tag);
+    std::vector<Id> ids(100);
+    assert(w.spawn_many(m,ids.size(),ids.data())==100 && w.count(m,0)==100 && w.first_dead(ids.data(),100)==-1);
+    std::vector<float> values(100), back(100);
+    for(size_t i=0;i<values.size();++i) values[i]=float(i);
+    assert(w.put_many(ids.data(),100,x,values.data()));
+    assert(w.transfer(m,0,x,back.data(),100,false) && back==values);
+    // A dead id, or a field without storage, rejects the whole write.
+    assert(w.erase(ids[50]) && w.first_dead(ids.data(),100)==50);
+    std::vector<float> poison(100,-1.0f);
+    assert(!w.put_many(ids.data(),100,x,poison.data()) && !w.put_many(ids.data(),1,tag,values.data()));
+    assert(w.transfer(m,0,x,back.data(),99,false));
+    for(size_t i=0;i<99;++i) assert(back[i]>=0.0f);
+    // Dead and repeated ids are skipped.
+    std::vector<Id> again(ids);
+    again.push_back(ids[0]);
+    assert(w.erase_many(again.data(),again.size())==99 && w.count(m,0)==0);
+    // Short capacity or an invalid mask spawns nothing.
+    Id one=0;
+    assert(w.spawn_many(m,w.remaining()+1,&one)==0 && one==0 && w.spawn_many(bit(40),1,&one)==0 && w.count(0,0)==0);
+}
 int main(){
-    parity(true); parity(false); churn(); natives();
-    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels");
+    parity(true); parity(false); churn(); natives(); bulk();
+    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations");
 }

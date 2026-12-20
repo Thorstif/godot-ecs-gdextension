@@ -186,6 +186,38 @@ public:
 #endif
         return true;
     }
+    // Bulk operations. Each validates everything before changing anything.
+    // Spawns n entities with mask m into out. Returns n, or 0 if m is invalid or
+    // capacity is short (then nothing is spawned).
+    size_t spawn_many(Mask m, size_t n, Id *out) {
+        if(!valid(m) || n>remaining() || (n && !out)) return 0;
+        for(size_t k=0;k<n;++k) out[k]=spawn(m);
+        return n;
+    }
+    // Writes one value per id into field i. False, writing nothing, if any id is
+    // dead or lacks the field.
+    bool put_many(const Id *ids, size_t n, int i, const void *src) {
+        if(!size(i) || (n && (!ids || !src))) return false;
+        for(size_t k=0;k<n;++k) {
+            auto m=mask(ids[k]);
+            if(m<0 || !(m & bit(i))) return false;
+        }
+        auto bytes=static_cast<const unsigned char*>(src);
+        for(size_t k=0;k<n;++k) put(ids[k],i,bytes+k*size(i));
+        return true;
+    }
+    // Destroys the ids that are alive, skipping dead and repeated ones. Returns
+    // how many were destroyed.
+    size_t erase_many(const Id *ids, size_t n) {
+        size_t erased=0;
+        for(size_t k=0;k<n;++k) erased+=erase(ids[k]);
+        return erased;
+    }
+    // Index of the first id that is not alive, or -1.
+    int64_t first_dead(const Id *ids, size_t n) const {
+        for(size_t k=0;k<n;++k) if(mask(ids[k])<0) return int64_t(k);
+        return -1;
+    }
     template<class F> void visit(Mask required, Mask exclude, Mask columns, F fn) {
         if(!valid(required|exclude|columns) || (columns & ~required)) return;
 #ifdef SIM_FLECS

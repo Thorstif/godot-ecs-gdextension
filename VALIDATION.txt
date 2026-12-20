@@ -14,8 +14,10 @@ Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
 PASS  93,750  /  9fc5bab7    5709b200f8/linux    dense    coi=n/a
 DEMO OK
 Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
-dense native 10k Vector2, step only: p50 25 us  p95 35 us  callbacks 0
-dense script 10k Vector2, step only: p50 588 us  p95 601 us  callbacks 20
+dense native 10k Vector2, step only: p50 7 us  p95 8 us  callbacks 0
+dense script 10k Vector2, step only: p50 587 us  p95 665 us  callbacks 20
+dense churn 1024 of 10k, per-entity: p50 13018 us  p95 14248 us
+dense churn 1024 of 10k, bulk: p50 163 us  p95 293 us
 
 Linux | flecs
 Native PASS: 2 x 600 steps, FMA control, 30000 structural operations
@@ -28,8 +30,10 @@ Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
 PASS  93,750  /  9fc5bab7    3994f13fd7/linux    flecs    coi=n/a
 DEMO OK
 Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
-flecs native 10k Vector2, step only: p50 27 us  p95 51 us  callbacks 0
-flecs script 10k Vector2, step only: p50 588 us  p95 611 us  callbacks 20
+flecs native 10k Vector2, step only: p50 8 us  p95 8 us  callbacks 0
+flecs script 10k Vector2, step only: p50 589 us  p95 668 us  callbacks 20
+flecs churn 1024 of 10k, per-entity: p50 14097 us  p95 19040 us
+flecs churn 1024 of 10k, bulk: p50 761 us  p95 853 us
 
 Desktop Chromium | Flecs
 Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
@@ -40,22 +44,26 @@ Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
 PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=true
 Passing isolation modes [False, True]
 
-Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | typed native kernels
-Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels
+Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | typed native kernels, bulk operations
+Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations
 Storage: dense
 PASS  93,750  /  9fc5bab7
-RESULT 74 checks, 0 failures
-PASS  93,750  /  9fc5bab7    d241861bc5/windows    dense    coi=n/a
+RESULT 85 checks, 0 failures
+PASS  93,750  /  9fc5bab7    9df8c4710b/windows    dense    coi=n/a
 DEMO OK
 dense native 10k Vector2, step only: p50 7 us  p95 8 us  callbacks 0
-dense script 10k Vector2, step only: p50 588 us  p95 601 us  callbacks 20
+dense script 10k Vector2, step only: p50 587 us  p95 665 us  callbacks 20
+dense churn 1024 of 10k, per-entity: p50 13018 us  p95 14248 us
+dense churn 1024 of 10k, bulk: p50 163 us  p95 293 us
 Storage: flecs
 PASS  93,750  /  9fc5bab7
-RESULT 74 checks, 0 failures
-PASS  93,750  /  9fc5bab7    223a260541/windows    flecs    coi=n/a
+RESULT 85 checks, 0 failures
+PASS  93,750  /  9fc5bab7    a3afc3a197/windows    flecs    coi=n/a
 DEMO OK
-flecs native 10k Vector2, step only: p50 7 us  p95 8 us  callbacks 0
-flecs script 10k Vector2, step only: p50 588 us  p95 611 us  callbacks 20
+flecs native 10k Vector2, step only: p50 8 us  p95 8 us  callbacks 0
+flecs script 10k Vector2, step only: p50 589 us  p95 668 us  callbacks 20
+flecs churn 1024 of 10k, per-entity: p50 14097 us  p95 19040 us
+flecs churn 1024 of 10k, bulk: p50 761 us  p95 853 us
 
 Physical iPhone | GitHub Pages, ordinary HTTPS (no COOP/COEP) | 2026-12-20
 Build 68b7ce469a/web_dlink_nothreads_release (flecs), commit 4699460

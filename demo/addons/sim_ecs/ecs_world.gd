@@ -4,9 +4,12 @@ extends RefCounted
 enum { TAG, I32, I64, F32, VEC2_F32, VEC3_F32 }
 enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9, BACKEND, POPULATE, TRANSFORMS,
 	RETIRED_13, REMAINING, KERNEL_FIND, KERNEL_TERMS, KERNEL_TERM, KERNEL_PARAMS, KERNEL_RUN, KERNEL_COUNT, KERNEL_NAME,
-	KERNEL_PROBLEM }
+	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD }
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
 const WIDTH := [0, 4, 8, 4, 8, 12]
+const PACKED := [TYPE_NIL, TYPE_PACKED_INT32_ARRAY, TYPE_PACKED_INT64_ARRAY, TYPE_PACKED_FLOAT32_ARRAY,
+	TYPE_PACKED_VECTOR2_ARRAY, TYPE_PACKED_VECTOR3_ARRAY]
+const DOOMED := -2 # Preflight: alive now, destroyed by an earlier destroy_many in this log.
 const Batch = preload("res://addons/sim_ecs/ecs_batch.gd")
 var batch_size := 512
 var scratch_limit := 16 * 1024 * 1024
@@ -21,6 +24,8 @@ var _kinds := {}
 var _systems := {}
 var _order := []
 var _pending := []
+var _queued := 0 # Entity operations in _pending, counted against command_limit.
+var _ranges := [] # [first ticket, ids] for each spawn_many replayed this tick.
 var _events := []
 var _outbox := []
 var _resolved := {}
@@ -53,8 +58,9 @@ func close() -> void:
 	_order.clear()
 	_events.clear()
 	_outbox.clear()
-	_pending.clear()
+	_clear_pending()
 	_resolved.clear()
+	_ranges.clear()
 	_db = null
 
 func define_value(key: StringName, kind: int) -> Error:
@@ -114,18 +120,38 @@ func _put(id: int, key: StringName, value: Variant) -> bool:
 	one[0] = value
 	return bool(_db.op(Op.PUT, id, _fields[key], one))
 
-func _queue(action: String, id: int, data: Dictionary) -> Error:
-	if not _db or _fault or not _frozen or _pending.size() >= command_limit:
-		return _fail("Invalid state or command limit reached")
-	for key in data:
-		if not _fields.has(key) or (action != "remove" and not _valid_value(key, data[key])):
-			return _fail("Invalid value for " + str(key))
-	_pending.append([action, id, data.duplicate()])
+func _clear_pending() -> void:
+	_pending.clear()
+	_queued = 0
+
+# command_limit bounds what accumulates during a step. Outside a step every
+# command commits at once, so bulk operations of any size are allowed there.
+func _can_queue(cost: int) -> bool:
+	if not _db or _fault or not _frozen:
+		_fail("World closed, faulted or not frozen")
+		return false
+	if _busy and _queued + cost > command_limit:
+		_fail("Command limit reached (%d entity operations per step)" % command_limit)
+		return false
+	return true
+
+# Appends a command, committing it at once outside a step.
+func _enqueue(cmd: Array, cost: int) -> Error:
+	_pending.append(cmd)
+	_queued += cost
 	if _busy:
 		return OK
 	var result := _commit()
-	_pending.clear()
+	_clear_pending()
 	return result
+
+func _queue(action: String, id: int, data: Dictionary) -> Error:
+	if not _can_queue(1):
+		return ERR_INVALID_DATA
+	for key in data:
+		if not _fields.has(key) or (action != "remove" and not _valid_value(key, data[key])):
+			return _fail("Invalid value for " + str(key))
+	return _enqueue([action, id, data.duplicate()], 1)
 
 ## During callbacks, spawn returns a negative ticket valid for this tick.
 func spawn(data: Dictionary) -> int:
@@ -140,7 +166,69 @@ func spawn(data: Dictionary) -> int:
 	return id
 
 func resolve(ticket: int) -> int:
-	return _resolved.get(ticket, 0) if ticket < 0 else ticket
+	if ticket >= 0:
+		return ticket
+	if _resolved.has(ticket):
+		return _resolved[ticket]
+	for r in _ranges:
+		var k: int = r[0] - ticket
+		if k >= 0 and k < r[1].size():
+			return r[1][k]
+	return 0
+
+## Spawns many entities in one command. values maps value components to packed
+## arrays of equal length: PackedInt32Array for I32, PackedInt64Array for I64,
+## PackedFloat32Array for F32, PackedVector2Array for VEC2_F32 and
+## PackedVector3Array for VEC3_F32. extra lists further components: tags, or
+## values left at zero. count is required only when values is empty.
+## Outside a step, returns the new ids. During a step, returns negative tickets
+## that resolve() maps to ids after the step, like spawn(). Returns an empty
+## array on failure, with last_error() set.
+func spawn_many(values: Dictionary, extra: Array = [], count: int = -1) -> PackedInt64Array:
+	var n := count
+	for key in values:
+		if not _fields.has(key) or _kinds[key] == TAG or typeof(values[key]) != PACKED[_kinds[key]]:
+			_fail("Invalid bulk values for " + str(key))
+			return PackedInt64Array()
+		if n < 0:
+			n = values[key].size()
+		if values[key].size() != n:
+			_fail("Bulk value length mismatch: " + str(key))
+			return PackedInt64Array()
+	if _unknown(extra):
+		return PackedInt64Array()
+	var bits := _mask(values.keys() + extra)
+	if n < 0:
+		_fail("Bulk spawn without values needs a count")
+		return PackedInt64Array()
+	if n == 0 or not _can_queue(n):
+		return PackedInt64Array()
+	var first := _next_ticket
+	_next_ticket -= n
+	var data := {}
+	for key in values:
+		# During a step the caller keeps a live reference until the commit.
+		data[key] = values[key].duplicate() if _busy else values[key]
+	var before := _ranges.size()
+	var status := _enqueue(["spawn_many", first, data, bits, n], n)
+	if _busy:
+		return PackedInt64Array(range(first, first - n, -1)) if status == OK else PackedInt64Array()
+	var ids := PackedInt64Array()
+	if _ranges.size() > before:
+		ids = _ranges.pop_back()[1]
+	return ids if status == OK else PackedInt64Array()
+
+## Destroys many live entities in one command. Repeated ids are allowed; tickets
+## are not. During a step the destruction is deferred like destroy().
+func destroy_many(ids: PackedInt64Array) -> Error:
+	if not _can_queue(ids.size()):
+		return ERR_INVALID_DATA
+	var dead: int = _db.op(Op.FIRST_DEAD, ids)
+	if dead >= 0:
+		return _fail("Stale entity or ticket in bulk destroy at index %d" % dead)
+	if ids.is_empty():
+		return OK
+	return _enqueue(["destroy_many", 0, ids.duplicate() if _busy else ids], ids.size())
 
 func destroy(id: int) -> Error:
 	return _queue("destroy", id, {})
@@ -170,19 +258,59 @@ func transforms(key: StringName, required: Array = [], excluded: Array = []) -> 
 	var lanes := 8 if _kinds[key] == VEC2_F32 else 12
 	return _db.op(Op.TRANSFORMS, m, ex, _fields[key], _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
 
+# id's mask as earlier commands in this log leave it, for ids not yet in shadow.
+func _origin(id: int, born: Array, doomed: Array) -> int:
+	if id < 0:
+		for cmd in born:
+			if id <= cmd[1] and id > cmd[1] - cmd[4]:
+				return cmd[3]
+		return -1
+	var m: int = _db.op(Op.MASK, id)
+	if m >= 0:
+		for sorted in doomed:
+			if _has(sorted, id):
+				return DOOMED
+	return m
+
+func _has(sorted: PackedInt64Array, id: int) -> bool:
+	var i := sorted.bsearch(id)
+	return i < sorted.size() and sorted[i] == id
+
+# Validates the whole log against a shadow of entity masks, then replays it.
 func _commit() -> Error:
 	var shadow := {}
 	var spawns := 0
+	var born := [] # spawn_many commands seen so far.
+	var doomed := [] # Sorted ids of destroy_many commands seen so far.
+	var singles := false # Bulk destroys only need lookups when per-entity commands exist.
 	for cmd in _pending:
+		if cmd[0] != "spawn_many" and cmd[0] != "destroy_many":
+			singles = true
+			break
+	for cmd in _pending:
+		match cmd[0]:
+			"spawn_many":
+				spawns += cmd[4]
+				born.append(cmd)
+				continue
+			"destroy_many":
+				if singles:
+					var sorted: PackedInt64Array = cmd[2].duplicate()
+					sorted.sort()
+					doomed.append(sorted)
+					for key in shadow.keys():
+						if key > 0 and _has(sorted, key):
+							shadow[key] = -1
+				continue
 		var id: int = cmd[1]
 		var bits := _mask(cmd[2].keys())
-		var m: int = shadow[id] if shadow.has(id) else _db.op(Op.MASK, id)
 		if cmd[0] == "spawn":
 			spawns += 1
 			shadow[id] = bits
 			continue
+		var m: int = shadow[id] if shadow.has(id) else _origin(id, born, doomed)
 		if m < 0:
-			if cmd[0] == "destroy" and shadow.has(id):
+			if cmd[0] == "destroy" and (shadow.has(id) or m == DOOMED):
 				continue
 			return _fail("Stale entity or unresolved ticket")
 		match cmd[0]:
@@ -195,6 +323,19 @@ func _commit() -> Error:
 	if spawns > _db.op(Op.REMAINING):
 		return _fail("Insufficient spawn capacity")
 	for cmd in _pending:
+		match cmd[0]:
+			"spawn_many":
+				var ids: Variant = _db.op(Op.SPAWN_MANY, cmd[3], cmd[4], _array(I64, cmd[4]))
+				if not ids is PackedInt64Array:
+					return _fail("Entity capacity exhausted")
+				_ranges.append([cmd[1], ids])
+				for key in cmd[2]:
+					if not _db.op(Op.PUT_MANY, _fields[key], ids, cmd[2][key]):
+						return _fail("Component write failed")
+				continue
+			"destroy_many":
+				_db.op(Op.ERASE_MANY, cmd[2])
+				continue
 		var id := resolve(cmd[1])
 		var bits := _mask(cmd[2].keys())
 		match cmd[0]:
@@ -410,6 +551,7 @@ func step(dt: float) -> Error:
 	_busy = true
 	_error = ""
 	_resolved.clear()
+	_ranges.clear()
 	callbacks = 0
 	staged_bytes = 0
 	for sys in _order:
@@ -427,7 +569,7 @@ func step(dt: float) -> Error:
 		tick += 1
 		_events = _outbox
 	_outbox = []
-	_pending.clear()
+	_clear_pending()
 	_busy = false
 	if _closing:
 		close()

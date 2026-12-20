@@ -86,6 +86,21 @@ const void *first_const(int kind,void *p){
     }
 }
 bool field_index(int64_t i){return i>=0 && i<MAX_FIELDS;}
+// Borrows a packed array argument of one exact type for the duration of a call.
+struct Packed {
+    Type type;
+    Storage s;
+    int64_t n=-1;
+    bool ok=false;
+    Packed(C v,Type t):type(t){
+        if(variant_get_type(v)!=t || (n=length(v))<0) return;
+        get_variant_to_type_constructor(t)(&s,const_cast<V>(v));
+        ok=true;
+    }
+    ~Packed(){if(ok) variant_get_ptr_destructor(type)(&s);}
+    Packed(const Packed&)=delete;
+    Packed &operator=(const Packed&)=delete;
+};
 // Copies a String argument into buf as UTF-8. False if not a String or too long.
 template<size_t N> bool read_name(C v,char (&buf)[N]){
     if(variant_get_type(v)!=T(STRING)) return false;
@@ -105,7 +120,9 @@ double real(C p){
 // Opcodes: 0 define, 1 spawn, 2 erase, 3 mask, 4 change, 5 count, 6 read, 7 write,
 // 8 put, 9 retired, 10 backend, 11 populate, 12 transforms, 13 retired, 14 remaining,
 // 15 kernel id by name, 16 term count, 17 term kind|write<<8, 18 param count,
-// 19 run kernel, 20 kernel slot count, 21 kernel name, 22 registration problem by name.
+// 19 run kernel, 20 kernel slot count, 21 kernel name, 22 registration problem by name,
+// 23 spawn many (mask, n, PackedInt64Array out), 24 put many (field, ids, values),
+// 25 erase many (ids), 26 first dead id index (ids).
 void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExtensionCallError *error){
     auto &world=*static_cast<World*>(instance);
     *error={};
@@ -115,11 +132,12 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     };
     if(argc<1 || variant_get_type(args[0])!=T(INT)) return reply(-1);
     auto op=integer(args[0]);
-    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,7,1,2,2};
+    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,7,1,2,2,4,4,2,2};
     constexpr int ops=int(sizeof(counts)/sizeof(counts[0]));
     if(op<0 || op>=ops || argc!=counts[op]) return reply(-1);
     // Trailing non-integer arguments: packed arrays, floats or a String.
-    const int trailing=(op>=6 && op<=9) || op==12 || op==13 || op==15 || op==22 ? 1 : op==19 ? 2 : 0;
+    const int trailing=(op>=6 && op<=9) || op==12 || op==13 || op==15 || op==22 || op==23 || op>=25 ? 1 :
+        op==19 || op==24 ? 2 : 0;
     int64_t a[8]{};
     for(int j=1;j<argc-trailing;++j){
         if(variant_get_type(args[j])!=T(INT)) return reply(-1);
@@ -179,6 +197,33 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             bool ok=run_native(world,a[1],fields,n,a[2],a[3],dt,params);
             variant_get_ptr_destructor(T(PACKED_FLOAT32_ARRAY))(&values);
             return reply(ok);
+        }
+        case 23: {
+            Packed ids(args[3],packed[I64]);
+            if(!ids.ok || a[2]<0 || ids.n!=a[2] || !world.valid(a[1]) || uint64_t(a[2])>uint64_t(world.remaining()))
+                return reply(0);
+            Id *dst=ids.n ? static_cast<Id*>(first(I64,&ids.s)) : nullptr;
+            if(world.spawn_many(a[1],size_t(ids.n),dst)!=size_t(ids.n)) return reply(0);
+            variant_destroy(out);
+            get_variant_from_type_constructor(packed[I64])(out,&ids.s);
+            return;
+        }
+        case 24: {
+            if(!field_index(a[1])) return reply(0);
+            int field=int(a[1]), kind=world.kind(field);
+            if(kind<=TAG) return reply(0);
+            Packed ids(args[2],packed[I64]), values(args[3],packed[kind]);
+            if(!ids.ok || !values.ok || ids.n!=values.n) return reply(0);
+            if(!ids.n) return reply(1);
+            return reply(world.put_many(static_cast<const Id*>(first_const(I64,&ids.s)),size_t(ids.n),field,
+                first_const(kind,&values.s)));
+        }
+        case 25:
+        case 26: {
+            Packed ids(args[1],packed[I64]);
+            if(!ids.ok) return reply(op==25 ? 0 : -2);
+            auto p=ids.n ? static_cast<const Id*>(first_const(I64,&ids.s)) : nullptr;
+            return reply(op==25 ? int64_t(world.erase_many(p,size_t(ids.n))) : world.first_dead(p,size_t(ids.n)));
         }
         case 20: return reply(Registry::get().size());
         case 21: {

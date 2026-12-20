@@ -105,7 +105,24 @@ func _exit_tree() -> void:
     w.close()
 ```
 
-Check Error results during setup too. For mass creation, use populate(["p","v"], 10000) then set_column with a complete matching packed array. See demo/main.gd. add_movement and add_orbit are shortcuts for built-in native kernels; see [Native systems](#native-systems) for writing your own. The low-level SimStorage.op method is private implementation detail.
+Check Error results during setup too. To create or remove many entities at once, use spawn_many and destroy_many (see [Bulk spawn and destroy](#bulk-spawn-and-destroy)). To fill a fresh world, populate(["p","v"], 10000) followed by set_column with a complete matching packed array is the cheapest option. See demo/main.gd. add_movement and add_orbit are shortcuts for built-in native kernels; see [Native systems](#native-systems) for writing your own. The low-level SimStorage.op method is private implementation detail.
+
+## Bulk spawn and destroy
+
+Per-entity spawn and destroy cost several dictionary and bridge operations each. For bullets, particles and other high-churn entities, spawn and destroy in bulk:
+
+```gdscript
+# Values are packed arrays of one length; extra lists tags (or values left at zero).
+var ids := w.spawn_many({&"p": positions, &"v": velocities}, [&"bullet"])
+w.destroy_many(expired) # PackedInt64Array of live ids
+w.spawn_many({}, [&"p", &"v"], 100) # No values: pass a count.
+```
+
+- The packed type must match the component: PackedInt32Array for I32, PackedInt64Array for I64, PackedFloat32Array for F32, PackedVector2Array for VEC2_F32 and PackedVector3Array for VEC3_F32. Tags cannot carry values.
+- Outside a step both apply immediately and spawn_many returns the new ids. During a callback they queue like other commands, and spawn_many returns one negative ticket per entity. Use the tickets in later commands of the same tick (for example add or destroy), and resolve them after the step.
+- destroy_many accepts repeated ids but not tickets or dead ids. It checks every id when called and fails without queuing anything if one is not alive.
+- During a step, each bulk command counts its rows against command_limit; outside a step there is no limit, since commands commit at once. Preflight treats bulk commands like the per-entity ones: a write, add or remove to an entity that an earlier destroy_many in the same tick destroys fails the whole tick, and nothing is applied.
+- Replacing 1,024 of 10,240 entities in one step took about 0.16 ms with dense storage and 0.76 ms with Flecs on Windows x64, against 13 to 14 ms with per-entity commands. benchmark.gd reports both.
 
 ## Native systems
 
@@ -159,7 +176,7 @@ func drag(batch: EcsBatch, dt: float) -> Error:
 - Registration order breaks ties. The final three optional system arguments are required tags/values, exclusions and predecessor system names. Cycles and missing predecessors fail at freeze.
 - entities(required, excluded), count(required, excluded), column(key, required, excluded) and transforms(key, required, excluded) return snapshots. Use identical filters for corresponding IDs and values. Writes can move rows. Never treat row numbers as handles.
 - set_column checks packed type and full length. transforms returns a flat 8- or 12-float buffer per row for MultiMesh with no custom/color lanes. Samples use fixed groups, not a spatial partition.
-- spawn, add, remove, write and destroy apply immediately outside step. During callbacks they queue until the end of the tick. A negative spawn ticket can be used by subsequent queued commands. Resolve it after success and before the next step. Positive IDs include world, slot generation and index. Never serialize them as save IDs.
+- spawn, spawn_many, add, remove, write, destroy and destroy_many apply immediately outside step. During callbacks they queue until the end of the tick. A negative spawn ticket can be used by subsequent queued commands. Resolve it after success and before the next step. Positive IDs include world, slot generation and index. Never serialize them as save IDs.
 - Batches are synchronous. Do not await, recurse or modify private fields. Submit every writable column once. A retained packed snapshot is safe, a retained batch cannot submit. Script callbacks must return an explicit Error. Engine script errors that do not propagate through the return value are outside this contract.
 - The script bridge gathers a full query including IDs, slices batches, stages outputs and scatters only after validation. The 16 MiB scratch check bounds estimated column payload, not total peak memory. Slices, Godot copy-on-write and allocator overhead cost extra. Tune batch_size, scratch_limit, command_limit and event_limit before stepping.
 - post(dictionary) queues a value event during a callback. Consume take_events() after each successful tick. Unread events are replaced on the next successful tick. Keep payloads value-only.
@@ -189,6 +206,6 @@ Every push to main that passes CI publishes the web exports to GitHub Pages: the
 
 ## Scope and release status
 
-Both backends passed all 74 Godot checks on Windows x64 (MSVC). Linux x86-64 passed the earlier 58-check suite locally and runs the current suite in CI. The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
+Both backends passed all 85 Godot checks on Windows x64 (MSVC). Linux x86-64 passed the earlier 58-check suite locally and runs the current suite in CI. The Flecs web release passed both numerical fixtures on loopback in desktop Chromium with isolation enabled and disabled. On a physical iPhone over ordinary HTTPS (GitHub Pages), the Flecs web build ran in Safari and Brave at 60 fps with about 600 us per step at 50k entities. Android has not been tested, for lack of a device. macOS, isolated HTTPS on phones and hosted embeds also still need verification. The code does not include a read-only Explorer endpoint, general runtime struct schemas, native C++ component registration (kernels bind to script-defined values), spatial culling, interpolation, physics, networking, parallel scheduling or a static engine fallback. The system scheduler and command log run in GDScript. Native hot loops do not allocate per entity. Keep high-churn operations in bulk where possible.
 
 See VALIDATION.txt for recorded local results. The included header carries its own license. External dependencies retain their upstream licenses.
