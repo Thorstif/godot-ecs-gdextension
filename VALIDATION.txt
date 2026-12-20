@@ -45,16 +45,17 @@ Build configuration: Emscripten 4.0.20, single-threaded, GDExtension support.
 PASS  93,750  /  9fc5bab7    00d37d33a0/web_dlink_nothreads_release    flecs    coi=true
 Passing isolation modes [False, True]
 
-Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage only (Flecs removed), DLL 205,824 bytes
-Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations
+Windows 11 x64 | MSVC 14.51 (VS 18 Community) | ./test-windows.ps1 | dense storage, oriented and interpolated transforms
+Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms
 PASS  93,750  /  9fc5bab7
-RESULT 85 checks, 0 failures
-PASS  93,750  /  9fc5bab7    9176f9badd/windows    coi=n/a
+RESULT 89 checks, 0 failures
+PASS  93,750  /  9fc5bab7    1376150e92/windows    coi=n/a
 DEMO OK
-native 10k Vector2, step only: p50 7 us  p95 8 us  callbacks 0
-script 10k Vector2, step only: p50 647 us  p95 663 us  callbacks 20
-churn 1024 of 10k, per-entity: p50 13142 us  p95 13223 us
-churn 1024 of 10k, bulk: p50 148 us  p95 158 us
+native 10k Vector2, step only: p50 7 us  p95 14 us  callbacks 0
+script 10k Vector2, step only: p50 590 us  p95 714 us  callbacks 20
+churn 1024 of 10k, per-entity: p50 13327 us  p95 14840 us
+churn 1024 of 10k, bulk: p50 146 us  p95 175 us
+Demo captures at 1280x720 checked by eye: 2D and 3D markers point along their velocity.
 
 Physical iPhone | GitHub Pages, ordinary HTTPS (no COOP/COEP) | 2026-12-20
 Build 68b7ce469a/web_dlink_nothreads_release (flecs), commit 4699460

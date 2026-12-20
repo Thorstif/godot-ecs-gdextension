@@ -224,7 +224,43 @@ static void bulk(){
     Id one=0;
     assert(w.spawn_many(m,w.remaining()+1,&one)==0 && one==0 && w.spawn_many(bit(40),1,&one)==0 && w.count(0,0)==0);
 }
+static bool same(const float *got, std::initializer_list<float> want){
+    size_t i=0;
+    for(float w : want) if(!(got[i++]==w)) return false;
+    return true;
+}
+static void presentation(){
+    World w;
+    int p=w.define(V2), q=w.define(V2), d=w.define(V2), a=w.define(F32), k=w.define(F32);
+    int p3=w.define(V3), d3=w.define(V3);
+    Id e=w.spawn(bit(p)|bit(q)|bit(d)|bit(a)|bit(k));
+    const float pos[2]={2,4}, prev[2]={0,0}, dir[2]={0,3}, angle=0, two=2;
+    w.put(e,p,pos); w.put(e,q,prev); w.put(e,d,dir); w.put(e,a,&angle); w.put(e,k,&two);
+    Mask flat=bit(p)|bit(q)|bit(d)|bit(a)|bit(k);
+    float out[12];
+    // No options: identity basis at the position.
+    assert(w.transforms(p,flat,0,out,8) && same(out,{1,0,0,2, 0,1,0,4}));
+    // Halfway from prev, facing +Y, scale 2.
+    assert(w.transforms(p,flat,0,out,8,q,d,k,0.5f) && same(out,{0,-2,0,1, 2,0,0,2}));
+    // Angle facing: 0 radians keeps +X.
+    assert(w.transforms(p,flat,0,out,8,-1,a,-1,1.0f) && same(out,{1,0,0,2, 0,1,0,4}));
+    // Wrong kinds, alpha out of range or a short buffer are refused.
+    assert(!w.transforms(p,flat,0,out,8,a) && !w.transforms(p,flat,0,out,8,-1,d3) && !w.transforms(p,flat,0,out,8,-1,-1,d));
+    assert(!w.transforms(p,flat,0,out,8,q,-1,-1,1.5f) && !w.transforms(p,flat,0,out,8,q,-1,-1,std::nanf("")) && !w.transforms(p,flat,0,out,4));
+    // 3D: the mesh's -Z turns toward the direction.
+    Id f=w.spawn(bit(p3)|bit(d3));
+    const float at[3]={1,2,3}, east[3]={1,0,0}, ahead[3]={0,0,-5}, up[3]={0,2,0}, none[3]={0,0,0};
+    w.put(f,p3,at);
+    w.put(f,d3,east);
+    assert(w.transforms(p3,0,0,out,12,-1,d3) && same(out,{0,0,-1,1, 0,1,0,2, 1,0,0,3}));
+    w.put(f,d3,ahead);
+    assert(w.transforms(p3,0,0,out,12,-1,d3) && same(out,{1,0,0,1, 0,1,0,2, 0,0,1,3}));
+    w.put(f,d3,up);
+    assert(w.transforms(p3,0,0,out,12,-1,d3) && same(out,{1,0,0,1, 0,0,-1,2, 0,1,0,3}));
+    w.put(f,d3,none);
+    assert(w.transforms(p3,0,0,out,12,-1,d3) && same(out,{1,0,0,1, 0,1,0,2, 0,0,1,3}));
+}
 int main(){
-    parity(true); parity(false); churn(); natives(); bulk();
-    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations");
+    parity(true); parity(false); churn(); natives(); bulk(); presentation();
+    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms");
 }

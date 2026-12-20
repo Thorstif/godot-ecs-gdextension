@@ -1,8 +1,10 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 #include <map>
 #include <utility>
@@ -190,16 +192,74 @@ public:
         return true;
     }
     // MultiMesh transforms, no color or custom lanes. Caller sizes the full buffer.
-    bool transforms(int pos, Mask m, Mask ex, float *dst, size_t n) {
-        if((kind(pos)!=V2 && kind(pos)!=V3) || !valid(m|ex)) return false;
-        m|=bit(pos);
-        const size_t dim=kind(pos)==V2 ? 2 : 3;
+    // MultiMesh transforms for every matching row: 8 floats per row for a VEC2
+    // position, 12 for VEC3. Optional fields (-1 for none):
+    //   prev    same kind as pos; drawn position is prev + (pos - prev) * alpha.
+    //   facing  2D: F32 angle in radians or VEC2 direction, 0 / +X faces +X.
+    //           3D: VEC3 direction, which the mesh's -Z axis is turned toward.
+    //           A zero direction leaves the basis unrotated.
+    //   scale   F32 uniform scale.
+    // Presentation only: uses sqrt, sin and cos, so results are not bit-exact
+    // across platforms. Never feed them back into the simulation.
+    bool transforms(int pos, Mask m, Mask ex, float *dst, size_t n,
+                    int prev = -1, int facing = -1, int scale = -1, float alpha = 1.0f) {
+        const int pk=kind(pos);
+        if((pk!=V2 && pk!=V3) || !valid(m|ex) || !(alpha>=0.0f && alpha<=1.0f)) return false;
+        if(prev!=-1 && kind(prev)!=pk) return false;
+        if(facing!=-1 && !(pk==V2 ? (kind(facing)==F32 || kind(facing)==V2) : kind(facing)==V3)) return false;
+        if(scale!=-1 && kind(scale)!=F32) return false;
+        Mask cols=bit(pos);
+        for(int f : {prev, facing, scale}) if(f!=-1) cols|=bit(f);
+        m|=cols;
+        if(m & ex) return false;
+        const size_t dim=pk==V2 ? 2 : 3;
         if(n!=count(m,ex)*dim*4 || (n && !dst)) return false;
-        visit(m,ex,bit(pos),[&](const Block &b){
+        visit(m,ex,cols,[&](const Block &b){
             for(size_t row=0;row<b.count;++row) {
-                for(size_t axis=0;axis<dim;++axis) {
-                    *dst++=axis==0; *dst++=axis==1; *dst++=axis==2;
-                    std::memcpy(dst++,b.col[pos]+(row*dim+axis)*4,4);
+                float p[3]{}, q[3]{};
+                std::memcpy(p,b.col[pos]+row*dim*4,dim*4);
+                if(prev!=-1) {
+                    std::memcpy(q,b.col[prev]+row*dim*4,dim*4);
+                    for(size_t a=0;a<dim;++a) p[a]=q[a]+(p[a]-q[a])*alpha;
+                }
+                float k=1.0f;
+                if(scale!=-1) std::memcpy(&k,b.col[scale]+row*4,4);
+                // Basis columns x, y, z (z unused in 2D).
+                float x[3]={1,0,0}, y[3]={0,1,0}, z[3]={0,0,1};
+                if(facing!=-1 && dim==2) {
+                    float c=1, s=0;
+                    if(kind(facing)==F32) {
+                        float angle;
+                        std::memcpy(&angle,b.col[facing]+row*4,4);
+                        c=std::cos(angle); s=std::sin(angle);
+                    } else {
+                        float d[2];
+                        std::memcpy(d,b.col[facing]+row*8,8);
+                        float len=std::sqrt(d[0]*d[0]+d[1]*d[1]);
+                        if(len>0) {c=d[0]/len; s=d[1]/len;}
+                    }
+                    x[0]=c; x[1]=s; y[0]=-s; y[1]=c;
+                } else if(facing!=-1) {
+                    float d[3];
+                    std::memcpy(d,b.col[facing]+row*12,12);
+                    float len=std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+                    if(len>0) {
+                        for(int a=0;a<3;++a) z[a]=-d[a]/len;
+                        // x = up x z with up = +Y; straight up or down falls back to +X.
+                        x[0]=z[2]; x[1]=0; x[2]=-z[0];
+                        float xl=std::sqrt(x[0]*x[0]+x[2]*x[2]);
+                        if(xl>1e-6f) {x[0]/=xl; x[2]/=xl;}
+                        else {x[0]=1; x[2]=0;}
+                        y[0]=z[1]*x[2]-z[2]*x[1];
+                        y[1]=z[2]*x[0]-z[0]*x[2];
+                        y[2]=z[0]*x[1]-z[1]*x[0];
+                    }
+                }
+                // Row-major 2x4 (2D) or 3x4 (3D), as MultiMesh expects.
+                for(size_t r=0;r<dim;++r) {
+                    *dst++=x[r]*k; *dst++=y[r]*k;
+                    *dst++=dim==3 ? z[r]*k : 0.0f;
+                    *dst++=p[r];
                 }
             }
         });

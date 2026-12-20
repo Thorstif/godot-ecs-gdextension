@@ -142,6 +142,7 @@ func test_all():
 	test_native_kernels()
 	test_batch_isolation()
 	test_bulk()
+	test_transforms()
 
 func test_native_kernels():
 	w = World.new()
@@ -280,3 +281,18 @@ func bulk_step(batch, _dt):
 			if w.spawn_many({}, ["x"], 2).is_empty() and w.last_error().begins_with("Command limit"):
 				bulk_out = PackedInt64Array([1])
 	return OK
+
+func test_transforms():
+	w = World.new()
+	w.define_value("p", World.VEC2_F32)
+	w.define_value("q", World.VEC2_F32)
+	w.define_value("d", World.VEC2_F32)
+	w.define_value("k", World.F32)
+	w.add_copy("keep", "q", "p")
+	check(w.add_copy("bad", "q", "k") != OK,"copy needs matching columns")
+	w.freeze()
+	w.spawn({"p": Vector2(2,4), "q": Vector2.ZERO, "d": Vector2(0,3), "k": 2.0})
+	check(w.transforms("p",[],[],{"previous":"q","facing":"d","scale":"k","alpha":0.5}) == PackedFloat32Array([0,-2,0,1,2,0,0,2]),"oriented interpolated transform")
+	check(w.transforms("p",[],[],{"nope":1}).is_empty() and w.last_error().begins_with("Unknown transform option") and w.transforms("p",[],[],{"previous":"k"}).is_empty() and w.last_error().begins_with("Invalid transform options") and w.transforms("p",[],[],{"previous":"q","alpha":2.0}).is_empty(),"transform option validation")
+	check(w.step(0.1) == OK and w.column("q") == PackedVector2Array([Vector2(2,4)]),"copy kernel")
+	w.close()

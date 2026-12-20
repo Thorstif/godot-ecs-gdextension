@@ -45,6 +45,14 @@ template<class T> void damp(Rows<Write<T>> rows, float dt, Params params) {
     for (size_t i = 0; i < rows.size(); ++i) scale(v[i], keep);
 }
 
+// Terms: target (written), source (read). Copies source into target, for example
+// to keep last tick's position for interpolated drawing.
+template<class T> void copy(Rows<Write<T>, Read<T>> rows, float, Params) {
+    auto dst = rows.template col<0>();
+    auto src = rows.template col<1>();
+    for (size_t i = 0; i < rows.size(); ++i) dst[i] = src[i];
+}
+
 const Registrar builtins[] = {
     {"move_f32", move<float>},
     {"move_vec2", move<Vec2>},
@@ -55,5 +63,8 @@ const Registrar builtins[] = {
     {"damp_f32", damp<float>, 1},
     {"damp_vec2", damp<Vec2>, 1},
     {"damp_vec3", damp<Vec3>, 1},
+    {"copy_f32", copy<float>},
+    {"copy_vec2", copy<Vec2>},
+    {"copy_vec3", copy<Vec3>},
 };
 } // namespace

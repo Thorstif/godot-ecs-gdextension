@@ -122,7 +122,8 @@ double real(C p){
 // 15 kernel id by name, 16 term count, 17 term kind|write<<8, 18 param count,
 // 19 run kernel, 20 kernel slot count, 21 kernel name, 22 registration problem by name,
 // 23 spawn many (mask, n, PackedInt64Array out), 24 put many (field, ids, values),
-// 25 erase many (ids), 26 first dead id index (ids).
+// 25 erase many (ids), 26 first dead id index (ids), 27 transforms with options
+// (required, excluded, pos, prev, facing, scale, alpha FLOAT, PackedFloat32Array out).
 void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExtensionCallError *error){
     auto &world=*static_cast<World*>(instance);
     *error={};
@@ -132,12 +133,12 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
     };
     if(argc<1 || variant_get_type(args[0])!=T(INT)) return reply(-1);
     auto op=integer(args[0]);
-    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,7,1,2,2,4,4,2,2};
+    constexpr int counts[]={2,2,2,2,3,3,5,5,4,6,1,3,5,6,1,2,2,3,2,7,1,2,2,4,4,2,2,9};
     constexpr int ops=int(sizeof(counts)/sizeof(counts[0]));
     if(op<0 || op>=ops || argc!=counts[op]) return reply(-1);
     // Trailing non-integer arguments: packed arrays, floats or a String.
-    const int trailing=(op>=6 && op<=9) || op==12 || op==13 || op==15 || op==22 || op==23 || op>=25 ? 1 :
-        op==19 || op==24 ? 2 : 0;
+    const int trailing=op==19 || op==24 || op==27 ? 2 :
+        (op>=6 && op<=9) || op==12 || op==13 || op==15 || op==22 || op==23 || op==25 || op==26 ? 1 : 0;
     int64_t a[8]{};
     for(int j=1;j<argc-trailing;++j){
         if(variant_get_type(args[j])!=T(INT)) return reply(-1);
@@ -225,6 +226,19 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             if(!ids.ok) return reply(op==25 ? 0 : -2);
             auto p=ids.n ? static_cast<const Id*>(first_const(I64,&ids.s)) : nullptr;
             return reply(op==25 ? int64_t(world.erase_many(p,size_t(ids.n))) : world.first_dead(p,size_t(ids.n)));
+        }
+        case 27: {
+            if(!field_index(a[3])) return reply(0);
+            for(int j=4;j<=6;++j) if(a[j]!=-1 && !field_index(a[j])) return reply(0);
+            if(variant_get_type(args[7])!=T(FLOAT)) return reply(0);
+            Packed buffer(args[8],packed[F32]);
+            if(!buffer.ok) return reply(0);
+            float *dst=buffer.n ? static_cast<float*>(first(F32,&buffer.s)) : nullptr;
+            if(!world.transforms(int(a[3]),a[1],a[2],dst,size_t(buffer.n),int(a[4]),int(a[5]),int(a[6]),float(real(args[7]))))
+                return reply(0);
+            variant_destroy(out);
+            get_variant_from_type_constructor(packed[F32])(out,&buffer.s);
+            return;
         }
         case 20: return reply(Registry::get().size());
         case 21: {

@@ -19,8 +19,6 @@ var projection: Node3D
 var camera: Camera3D
 var runtime := 0.0
 var us := 0.0
-var tick := 0 # Physics steps taken; transforms only change on a step.
-var presented_tick := -1
 var ui: CanvasLayer
 
 func _ready() -> void:
@@ -103,9 +101,11 @@ func _rebuild() -> void:
 	var kind := World.VEC3_F32 if spatial else World.VEC2_F32
 	world.define_value("point",kind)
 	world.define_value("speed",kind)
+	world.define_value("last",kind) # Previous tick's point, for interpolated drawing.
 	for i in 3:
 		world.define_value("group%d"%i,World.TAG)
-	world.add_orbit("orbit","point","speed")
+	world.add_copy("remember","last","point")
+	world.add_orbit("orbit","point","speed",[],[],["remember"])
 	world.freeze()
 	display_root = Node.new()
 	add_child(display_root)
@@ -128,7 +128,7 @@ func _rebuild() -> void:
 		var n := int(COUNTS[count_index]/3.0)
 		if group == 0:
 			n += COUNTS[count_index]%3
-		world.populate(["point","speed",tag],n)
+		world.populate(["point","speed","last",tag],n)
 		var points = PackedVector3Array() if spatial else PackedVector2Array()
 		var speeds = PackedVector3Array() if spatial else PackedVector2Array()
 		for i in n:
@@ -144,11 +144,12 @@ func _rebuild() -> void:
 				points.append(p)
 				speeds.append(v)
 		world.set_column("point",points,[tag])
+		world.set_column("last",points,[tag])
 		world.set_column("speed",speeds,[tag])
 		var instances := MultiMesh.new()
 		if spatial:
 			var mesh := BoxMesh.new()
-			mesh.size = Vector3.ONE*0.039
+			mesh.size = Vector3(0.026,0.026,0.07) # Long axis follows the velocity.
 			var mat := StandardMaterial3D.new()
 			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			mat.albedo_color = PALETTE[group]
@@ -160,7 +161,7 @@ func _rebuild() -> void:
 			projection.add_child(view)
 		else:
 			var quad := QuadMesh.new()
-			quad.size = Vector2.ONE*2.3
+			quad.size = Vector2(3.6,1.5) # Long axis follows the velocity.
 			instances.mesh = quad
 			instances.transform_format = MultiMesh.TRANSFORM_2D
 			var view := MultiMeshInstance2D.new()
@@ -172,10 +173,12 @@ func _rebuild() -> void:
 	_labels()
 	_present()
 
-func _present() -> void:
-	presented_tick = tick
+# alpha blends from last tick's position to the current one, so motion stays
+# smooth when the display runs faster than the physics tick.
+func _present(alpha := 1.0) -> void:
+	var options := {"previous": "last", "facing": "speed", "alpha": alpha}
 	for group in 3:
-		layers[group].buffer = world.transforms("point",["group%d"%group])
+		layers[group].buffer = world.transforms("point",["group%d"%group],[],options)
 
 func _physics_process(delta: float) -> void:
 	if paused:
@@ -184,7 +187,6 @@ func _physics_process(delta: float) -> void:
 	if world.step(delta) != OK:
 		push_error(world.last_error())
 		paused = true
-	tick += 1
 	us = lerpf(us, float(Time.get_ticks_usec()-start),0.1)
 	runtime += delta
 	if Engine.get_physics_frames()%15 == 0:
@@ -196,8 +198,7 @@ func _process(_delta: float) -> void:
 			projection.rotation.y = runtime * 0.22
 		else:
 			plane.rotation = runtime*0.07
-		if tick != presented_tick:
-			_present()
+		_present(Engine.get_physics_interpolation_fraction())
 
 func _smoke() -> void:
 	for mode in 2:

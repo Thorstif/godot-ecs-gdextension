@@ -4,7 +4,8 @@ extends RefCounted
 enum { TAG, I32, I64, F32, VEC2_F32, VEC3_F32 }
 enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9, RETIRED_10, POPULATE, TRANSFORMS,
 	RETIRED_13, REMAINING, KERNEL_FIND, KERNEL_TERMS, KERNEL_TERM, KERNEL_PARAMS, KERNEL_RUN, KERNEL_COUNT, KERNEL_NAME,
-	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD }
+	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD, TRANSFORMS_EX }
+const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "alpha"]
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
 const WIDTH := [0, 4, 8, 4, 8, 12]
 const PACKED := [TYPE_NIL, TYPE_PACKED_INT32_ARRAY, TYPE_PACKED_INT64_ARRAY, TYPE_PACKED_FLOAT32_ARRAY,
@@ -247,13 +248,42 @@ func populate(keys: Array, n: int) -> Error:
 		return _fail("Invalid bulk spawn")
 	return OK if _db.op(Op.POPULATE, _mask(keys), n) else _fail("Capacity exceeded")
 
-func transforms(key: StringName, required: Array = [], excluded: Array = []) -> PackedFloat32Array:
-	var m := _mask(required + [key])
-	var ex := _mask(excluded)
-	if not _db or _unknown(required + excluded + [key]) or _kinds[key] not in [VEC2_F32, VEC3_F32]:
+## MultiMesh buffer for every row with key (VEC2_F32 or VEC3_F32): 8 floats per
+## row in 2D, 12 in 3D. Rows lacking an option's column are skipped. Options:
+##   previous: column of key's type holding last tick's value. The drawn position
+##             is previous + (key - previous) * alpha.
+##   alpha:    0 to 1, default 1. Pass Engine.get_physics_interpolation_fraction()
+##             from _process to draw between physics ticks.
+##   facing:   2D: F32 angle in radians or VEC2_F32 direction (0 faces +X).
+##             3D: VEC3_F32 direction that the mesh's -Z axis turns toward.
+##   scale:    F32 uniform scale.
+func transforms(key: StringName, required: Array = [], excluded: Array = [], options: Dictionary = {}) -> PackedFloat32Array:
+	for name in options:
+		if name not in TRANSFORM_OPTIONS:
+			_fail("Unknown transform option: %s" % name)
+			return PackedFloat32Array()
+	var extra := []
+	for name in ["previous", "facing", "scale"]:
+		if options.has(name):
+			extra.append(options[name])
+	if not _db or _unknown(required + excluded + [key] + extra) or _kinds[key] not in [VEC2_F32, VEC3_F32]:
 		return PackedFloat32Array()
+	var m := _mask(required + [key] + extra)
+	var ex := _mask(excluded)
 	var lanes := 8 if _kinds[key] == VEC2_F32 else 12
-	return _db.op(Op.TRANSFORMS, m, ex, _fields[key], _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
+	var fields := []
+	for name in ["previous", "facing", "scale"]:
+		fields.append(_fields[options[name]] if options.has(name) else -1)
+	var alpha: Variant = options.get("alpha", 1.0)
+	if not (alpha is float or alpha is int):
+		_fail("Transform alpha must be a number")
+		return PackedFloat32Array()
+	var result: Variant = _db.op(Op.TRANSFORMS_EX, m, ex, _fields[key], fields[0], fields[1], fields[2], float(alpha),
+		_array(F32, lanes * _db.op(Op.COUNT, m, ex)))
+	if not result is PackedFloat32Array:
+		_fail("Invalid transform options: previous must match %s, facing and scale need suitable types, alpha 0 to 1" % key)
+		return PackedFloat32Array()
+	return result
 
 # id's mask as earlier commands in this log leave it, for ids not yet in shadow.
 func _origin(id: int, born: Array, doomed: Array) -> int:
@@ -444,6 +474,15 @@ func add_movement(label: StringName, pos: StringName, velocity: StringName,
 	if _kinds.get(pos, -1) < F32 or _kinds.get(pos) != _kinds.get(velocity):
 		return _fail("Movement requires matching floating-point columns")
 	return add_native_system(label, "move_" + SUFFIX[_kinds[pos]], [pos, velocity], required, excluded, after)
+
+## Copies source into target each step, for example to keep last tick's position
+## for transforms(..., {"previous": target}). Register it before systems that
+## change source, or order them after it.
+func add_copy(label: StringName, target: StringName, source: StringName,
+		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
+	if _kinds.get(target, -1) < F32 or _kinds.get(target) != _kinds.get(source):
+		return _fail("Copy requires matching floating-point columns")
+	return add_native_system(label, "copy_" + SUFFIX[_kinds[target]], [target, source], required, excluded, after)
 
 ## Symplectic Euler, unit spring about the origin. Writes both columns.
 func add_orbit(label: StringName, pos: StringName, velocity: StringName,
