@@ -10,6 +10,9 @@ enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9
 	COMMANDS_DISCARD, EVENT_ROWS, EVENT_COLUMN, COMMAND_LIMIT, COMMANDS_CHECK, PROFILE_MODE, PROFILE_CALL,
 	PROFILE_GRID, TRANSFORMS_ROLL, GATHER, GATHER_VALID, KERNEL_RUN_LOOKUP, KERNEL_LOOKUPS, KERNEL_LOOKUP,
 	KERNEL_RECORDS }
+# Script commands. Each is [command, id or first ticket, values or ids, mask, count];
+# only the bulk ones have a count.
+enum Cmd { SPAWN, DESTROY, ADD, REMOVE, SET, SPAWN_MANY, DESTROY_MANY }
 enum { SPAWN_SLOT = 1, EVENT_SLOT, TAG_SLOT, FIELD_SLOT }
 ## Profiling modes for set_profiling(): off, counters only, counters and times.
 enum { PROFILE_OFF, PROFILE_COUNTERS, PROFILE_TIMED }
@@ -60,6 +63,7 @@ var _channels := {} # Event channel key -> [native index, field names, kinds].
 var _bound_slots := 0 # Native command slots bound so far.
 var _order := []
 var _pending := []
+var _ones := [] # A reused array of one value per kind, for single writes.
 var _queued := 0 # Entity operations in _pending, counted against command_limit.
 var _ranges := [] # [first ticket, ids] for each spawn_many replayed this tick.
 var _events := []
@@ -78,6 +82,10 @@ var _busy := false
 var _fault := false
 var _closing := false
 var _error := ""
+
+func _init() -> void:
+	for kind in PACKED.size():
+		_ones.append(_array(kind, 1))
 
 func last_error() -> String:
 	return _error
@@ -164,7 +172,7 @@ func _valid_kind(kind: int, value: Variant) -> bool:
 func _put(id: int, key: StringName, value: Variant) -> bool:
 	if _kinds[key] == TAG:
 		return true
-	var one = _array(_kinds[key], 1)
+	var one = _ones[_kinds[key]]
 	one[0] = value
 	return bool(_db.op(Op.PUT, id, _fields[key], one))
 
@@ -193,19 +201,22 @@ func _enqueue(cmd: Array, cost: int) -> Error:
 	_clear_pending()
 	return result
 
-func _queue(action: String, id: int, data: Dictionary) -> Error:
+# Keeps data, so the caller must not hand over a dictionary that others can change.
+func _queue(command: Cmd, id: int, data: Dictionary) -> Error:
 	if not _can_queue(1):
 		return ERR_INVALID_DATA
+	var bits := 0
 	for key in data:
-		if not _fields.has(key) or (action != "remove" and not _valid_value(key, data[key])):
+		if not _fields.has(key) or (command != Cmd.REMOVE and not _valid_value(key, data[key])):
 			return _fail("Invalid value for " + str(key))
-	return _enqueue([action, id, data.duplicate()], 1)
+		bits |= 1 << _fields[key]
+	return _enqueue([command, id, data, bits], 1)
 
 ## During callbacks, spawn returns a negative ticket valid for this tick.
 func spawn(data: Dictionary) -> int:
 	var ticket := _next_ticket
 	_next_ticket -= 1
-	if _queue("spawn", ticket, data) != OK:
+	if _queue(Cmd.SPAWN, ticket, data.duplicate()) != OK:
 		return 0
 	if _busy:
 		return ticket
@@ -258,7 +269,7 @@ func spawn_many(values: Dictionary, extra: Array = [], count: int = -1) -> Packe
 		# During a step the caller keeps a live reference until the commit.
 		data[key] = values[key].duplicate() if _busy else values[key]
 	var before := _ranges.size()
-	var status := _enqueue(["spawn_many", first, data, bits, n], n)
+	var status := _enqueue([Cmd.SPAWN_MANY, first, data, bits, n], n)
 	if _busy:
 		return PackedInt64Array(range(first, first - n, -1)) if status == OK else PackedInt64Array()
 	var ids := PackedInt64Array()
@@ -276,19 +287,19 @@ func destroy_many(ids: PackedInt64Array) -> Error:
 		return _fail("Stale entity or ticket in bulk destroy at index %d" % dead)
 	if ids.is_empty():
 		return OK
-	return _enqueue(["destroy_many", 0, ids.duplicate() if _busy else ids], ids.size())
+	return _enqueue([Cmd.DESTROY_MANY, 0, ids.duplicate() if _busy else ids], ids.size())
 
 func destroy(id: int) -> Error:
-	return _queue("destroy", id, {})
+	return _queue(Cmd.DESTROY, id, {})
 
 func add(id: int, key: StringName, value: Variant = true) -> Error:
-	return _queue("add", id, {key: value})
+	return _queue(Cmd.ADD, id, {key: value})
 
 func remove(id: int, key: StringName) -> Error:
-	return _queue("remove", id, {key: true})
+	return _queue(Cmd.REMOVE, id, {key: true})
 
 func write(id: int, key: StringName, value: Variant) -> Error:
-	return _queue("set", id, {key: value})
+	return _queue(Cmd.SET, id, {key: value})
 
 func alive(id: int) -> bool:
 	return _db != null and _db.op(Op.MASK, id) >= 0
@@ -469,27 +480,27 @@ func _has(sorted: PackedInt64Array, id: int) -> bool:
 	var i := sorted.bsearch(id)
 	return i < sorted.size() and sorted[i] == id
 
-# Validates the whole log against a shadow of entity masks, then replays it.
-# Validates the whole script log before replaying any of it. With native, the
-# kernels' log is checked too (limit, and spawn capacity for both logs), so a
-# failure leaves both unapplied.
+# Validates the whole script log against a shadow of entity masks before
+# replaying any of it. With native, the kernels' log is checked too (limit, and
+# spawn capacity for both logs), so a failure leaves both unapplied.
 func _commit(native := false) -> Error:
 	var shadow := {}
 	var spawns := 0
-	var born := [] # spawn_many commands seen so far.
-	var doomed := [] # Sorted ids of destroy_many commands seen so far.
+	var born := [] # SPAWN_MANY commands seen so far.
+	var doomed := [] # Sorted ids of DESTROY_MANY commands seen so far.
 	var singles := false # Bulk destroys only need lookups when per-entity commands exist.
 	for cmd in _pending:
-		if cmd[0] != "spawn_many" and cmd[0] != "destroy_many":
+		if cmd[0] < Cmd.SPAWN_MANY:
 			singles = true
 			break
 	for cmd in _pending:
+		var id: int = cmd[1]
 		match cmd[0]:
-			"spawn_many":
+			Cmd.SPAWN_MANY:
 				spawns += cmd[4]
 				born.append(cmd)
 				continue
-			"destroy_many":
+			Cmd.DESTROY_MANY:
 				if singles:
 					var sorted: PackedInt64Array = cmd[2].duplicate()
 					sorted.sort()
@@ -498,23 +509,21 @@ func _commit(native := false) -> Error:
 						if key > 0 and _has(sorted, key):
 							shadow[key] = -1
 				continue
-		var id: int = cmd[1]
-		var bits := _mask(cmd[2].keys())
-		if cmd[0] == "spawn":
-			spawns += 1
-			shadow[id] = bits
-			continue
+			Cmd.SPAWN:
+				spawns += 1
+				shadow[id] = cmd[3]
+				continue
 		var m: int = shadow[id] if shadow.has(id) else _origin(id, born, doomed)
 		if m < 0:
-			if cmd[0] == "destroy" and (shadow.has(id) or m == DOOMED):
+			if cmd[0] == Cmd.DESTROY and (shadow.has(id) or m == DOOMED):
 				continue
 			return _fail("Stale entity or unresolved ticket")
 		match cmd[0]:
-			"destroy": shadow[id] = -1
-			"add": shadow[id] = m | bits
-			"remove": shadow[id] = m & ~bits
-			"set":
-				if (m & bits) != bits:
+			Cmd.DESTROY: shadow[id] = -1
+			Cmd.ADD: shadow[id] = m | cmd[3]
+			Cmd.REMOVE: shadow[id] = m & ~cmd[3]
+			Cmd.SET:
+				if (m & cmd[3]) != cmd[3]:
 					return _fail("Write to absent component")
 	if native:
 		match _db.op(Op.COMMANDS_CHECK, spawns):
@@ -523,35 +532,36 @@ func _commit(native := false) -> Error:
 	elif spawns > _db.op(Op.REMAINING):
 		return _fail("Insufficient spawn capacity")
 	for cmd in _pending:
+		var id: int = cmd[1]
 		match cmd[0]:
-			"spawn_many":
+			Cmd.SPAWN_MANY:
 				var ids: Variant = _db.op(Op.SPAWN_MANY, cmd[3], cmd[4], _array(I64, cmd[4]))
 				if not ids is PackedInt64Array:
 					return _fail("Entity capacity exhausted")
-				_ranges.append([cmd[1], ids])
+				_ranges.append([id, ids])
 				for key in cmd[2]:
 					if not _db.op(Op.PUT_MANY, _fields[key], ids, cmd[2][key]):
 						return _fail("Component write failed")
 				continue
-			"destroy_many":
+			Cmd.DESTROY_MANY:
 				_db.op(Op.ERASE_MANY, cmd[2])
 				continue
-		var id := resolve(cmd[1])
-		var bits := _mask(cmd[2].keys())
-		match cmd[0]:
-			"spawn":
-				id = _db.op(Op.SPAWN, bits)
+			Cmd.SPAWN:
+				id = _db.op(Op.SPAWN, cmd[3])
 				if id <= 0:
 					return _fail("Entity capacity exhausted")
 				_resolved[cmd[1]] = id
-			"destroy":
-				if alive(id):
-					_db.op(Op.ERASE, id)
-				continue
-			"add": _db.op(Op.CHANGE, id, _db.op(Op.MASK, id) | bits)
-			"remove":
-				_db.op(Op.CHANGE, id, _db.op(Op.MASK, id) & ~bits)
-				continue
+			_:
+				if id < 0:
+					id = resolve(id)
+				match cmd[0]:
+					Cmd.DESTROY:
+						_db.op(Op.ERASE, id) # Does nothing if already destroyed.
+						continue
+					Cmd.ADD: _db.op(Op.CHANGE, id, _db.op(Op.MASK, id) | cmd[3])
+					Cmd.REMOVE:
+						_db.op(Op.CHANGE, id, _db.op(Op.MASK, id) & ~cmd[3])
+						continue
 		for key in cmd[2]:
 			if not _put(id, key, cmd[2][key]):
 				return _fail("Component write failed")

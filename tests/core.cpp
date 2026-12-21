@@ -273,6 +273,38 @@ static void bulk(){
     Id one=0;
     assert(w.spawn_many(m,w.remaining()+1,&one)==0 && one==0 && w.spawn_many(bit(40),1,&one)==0 && w.count(0,0)==0);
 }
+// Bulk spawning must leave exactly what one spawn at a time does: the same
+// slots reused in the same order, zeroed values and every kind kept on moves.
+static void storage(){
+    const Mask low=(Mask(1)<<43)-1; // A token without its world's serial.
+    World one, many;
+    int f[KINDS];
+    for(int k=TAG;k<KINDS;++k) {f[k]=one.define(k); assert(many.define(k)==f[k]);}
+    const Mask all=bit(KINDS)-1;
+    std::vector<Id> a(40), b(40);
+    for(Id &id:a) id=one.spawn(all);
+    assert(many.spawn_many(all,b.size(),b.data())==b.size());
+    for(size_t i=0;i<a.size();i+=3) assert(one.erase(a[i]) && many.erase(b[i]));
+    a.assign(60,0); b.assign(60,0); // More than were freed, so both paths run.
+    for(Id &id:a) id=one.spawn(all);
+    assert(many.spawn_many(all,b.size(),b.data())==b.size());
+    for(size_t i=0;i<a.size();++i) assert((a[i]&low)==(b[i]&low) && many.mask(b[i])==all);
+    assert(many.populate(all,5) && many.count(all,0)==91 && many.populate(all,0));
+    assert(!many.populate(bit(KINDS),1) && !many.populate(all,many.remaining()+1) && many.count(0,0)==91);
+    // A value of each kind survives moves between tables and rows swapped into
+    // a hole; a field added back starts at zero.
+    const Bytes marks[12]={1,2,3,4,5,6,7,8,9,10,11,12}, zeros[12]{};
+    const Id id=b[7];
+    for(int k=I32;k<KINDS;++k) assert(many.put(id,f[k],marks));
+    assert(many.change(id,all&~bit(f[I64])) && many.erase(b[59]) && many.erase(b[0]) && many.change(id,all));
+    for(int k=I32;k<KINDS;++k) {
+        const Bytes *at=many.find(id,f[k]);
+        assert(at && std::memcmp(at,k==I64 ? zeros : marks,width[k])==0);
+    }
+    assert(!many.find(id,f[TAG]) && !many.find(id,-1) && !many.find(id,KINDS) && !many.find(b[0],f[I32]));
+    assert(many.change(id,bit(f[TAG])) && !many.find(id,f[F32]));
+}
+
 static bool same(const float *got, std::initializer_list<float> want){
     size_t i=0;
     for(float w : want) if(!(got[i++]==w)) return false;
@@ -399,6 +431,28 @@ static void grids(){
         std::vector<Id> moved;
         g.near(far,0.0f,[&](const Neighbor &n){moved.push_back(n.id);});
         assert(moved==std::vector<Id>{ids[1]});
+    }
+    // Cells past the coordinate limit clamp to the outermost one, on both sides.
+    {
+        World far;
+        int p=far.define(V2);
+        std::vector<Id> ids;
+        for(float x : {-3e38f,-2e9f,-0.5f,-0.0f,0.5f,2e9f,3e38f}) {
+            ids.push_back(far.spawn(bit(p)));
+            const Vec2 at{x,-1.0f};
+            far.put(ids.back(),p,&at);
+        }
+        Grid g;
+        assert(g.configure(far,p,-1,0,0,0.5f) && g.build(far)==7);
+        auto found=[&](float x,float r){
+            std::vector<Id> out;
+            g.near(Vec2{x,-1.0f},r,[&](const Neighbor &n){out.push_back(n.id);});
+            std::sort(out.begin(),out.end());
+            return out;
+        };
+        assert(found(-3e38f,1.0f)==std::vector<Id>{ids[0]} && found(-2e9f,1.0f)==std::vector<Id>{ids[1]});
+        assert(found(2e9f,1.0f)==std::vector<Id>{ids[5]} && found(3e38f,1.0f)==std::vector<Id>{ids[6]});
+        assert((found(0.0f,0.5f)==std::vector<Id>{ids[2],ids[3],ids[4]}));
     }
     // An empty world builds an empty grid.
     World w;
@@ -1177,7 +1231,7 @@ static void full_deaths(){
 }
 
 int main(){
-    parity(true); parity(false); churn(); natives(); bulk(); presentation(); grids(); separation(); resources(); culling();
+    parity(true); parity(false); churn(); natives(); bulk(); storage(); presentation(); grids(); separation(); resources(); culling();
     commands();
     nearest(); grid_profile(); impacts(); sweeps(); lookups(); rolled(); full_deaths();
     puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling, commands, nearest selection, grid counters, impacts, sweeps, lookups, roll, death events");

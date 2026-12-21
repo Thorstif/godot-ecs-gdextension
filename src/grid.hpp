@@ -19,6 +19,13 @@
 
 namespace sim {
 
+// std::isfinite and std::floor are library calls under MSVC, too slow per entry.
+inline bool is_finite(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
 // One entity found by a query.
 struct Neighbor {
     Id id;       // Entity token at the last build.
@@ -68,20 +75,22 @@ class Grid {
     float cell_ = 1.0f, inv_ = 1.0f;
     uint32_t buckets_ = 0;        // Power of two once built.
     std::vector<uint32_t> start_; // Bucket b holds entries [start_[b], start_[b+1]).
-    std::vector<uint32_t> cursor_;
-    std::vector<uint32_t> hash_;  // Scratch: bucket of each snapshot entry.
-    std::vector<Entry> scratch_;
+    std::vector<uint32_t> hash_;  // Scratch: bucket of each visited row, or SKIP.
     std::vector<Entry> entries_;
     bool built_ = false;
     GridStats *stats_ = nullptr;  // Counters while profiling, else null.
 
+    static constexpr uint32_t SKIP = UINT32_MAX; // Position not finite.
     // Cell coordinates stay well inside int32 so ranges never overflow.
     static constexpr float LIMIT = 1073741824.0f; // 2^30
     int32_t coord(float v) const {
-        float q = std::floor(v * inv_);
+        float q = v * inv_;
         if (!(q > -LIMIT)) q = -LIMIT;
         if (q > LIMIT) q = LIMIT;
-        return int32_t(q);
+        // Floor: truncate, then step down where that rounded up. Exact, since
+        // the truncated value is always a float.
+        const int32_t i = int32_t(q);
+        return i - (float(i) > q);
     }
     // Linear in x, so a row of neighbouring cells sits in consecutive buckets and
     // a query reads mostly contiguous memory. y and z scatter rows by large odd
@@ -142,23 +151,36 @@ class Grid {
         uint32_t hit[BATCH];
         float hit_d2[BATCH];
         int count = 0;
+        const Entry *const entries = entries_.data();
         int64_t examined = 0, matched = 0;
         auto flush = [&] {
             if constexpr (Count) matched += count;
-            for (int k = 0; k < count; ++k) fn(neighbor(entries_[hit[k]], hit_d2[k]));
+            for (int k = 0; k < count; ++k) fn(neighbor(entries[hit[k]], hit_d2[k]));
             count = 0;
         };
         auto scan = [&](uint32_t from, uint32_t to, int32_t y, int32_t z) {
             if constexpr (Count) examined += int64_t(start_[to]) - int64_t(start_[from]);
+            // Locals, so stores to the hit buffers cannot force reloads.
+            const float at[3] = {q[0], q[1], D == 3 ? q[D - 1] : 0.0f};
+            const float limit = r2;
+            const int32_t first = lo[0];
+            int found = count;
             for (uint32_t i = start_[from], end = start_[to]; i < end; ++i) {
-                const Entry &e = entries_[i];
-                const float d2 = dist2<D>(e, q);
-                const bool inside = (e.c[1] == y) & (e.c[2] == z) & (e.c[0] >= lo[0]) & (e.c[0] <= hi[0]) & (d2 <= r2);
-                hit[count] = i;
-                hit_d2[count] = d2;
-                count += inside;
-                if (count == BATCH) flush();
+                const Entry &e = entries[i];
+                const float d2 = dist2<D>(e, at);
+                // Unsigned, so one comparison covers both ends of the x range.
+                const bool inside = (e.c[1] == y) & (D == 2 || e.c[2] == z) &
+                    (uint32_t(e.c[0]) - uint32_t(first) < span) & (d2 <= limit);
+                hit[found] = i;
+                hit_d2[found] = d2;
+                found += inside;
+                if (found == BATCH) {
+                    count = found;
+                    flush();
+                    found = 0;
+                }
             }
+            count = found;
         };
         for (int32_t z = lo[2]; z <= hi[2]; ++z)
             for (int32_t y = lo[1]; y <= hi[1]; ++y) {
@@ -176,6 +198,48 @@ class Grid {
             stats_->matches += matched;
         }
         (void)examined; (void)matched;
+    }
+
+    // Two passes over the tables: count rows per bucket, then write each entry
+    // straight to its final place. Rows of a bucket keep their table order.
+    template<int D> size_t snapshot(World &w, Mask cols) {
+        size_t row = 0, kept = 0;
+        w.visit(required_, exclude_, cols, [&](const Block &b) {
+            const Bytes *pos = b.col[pos_];
+            for (size_t r = 0; r < b.count; ++r) {
+                float p[D];
+                std::memcpy(p, pos + r * sizeof p, sizeof p);
+                bool ok = is_finite(p[0]) && is_finite(p[1]);
+                if constexpr (D == 3) ok = ok && is_finite(p[2]);
+                uint32_t h = SKIP;
+                if (ok) {
+                    h = bucket(coord(p[0]), coord(p[1]), D == 3 ? coord(p[D - 1]) : 0);
+                    ++start_[h + 2];
+                    ++kept;
+                }
+                hash_[row++] = h;
+            }
+        });
+        // start_[h + 1] is bucket h's first free place while filling, which
+        // leaves it at the bucket's end: exactly the start of bucket h + 1.
+        for (size_t b = 2; b < start_.size(); ++b) start_[b] += start_[b - 1];
+        entries_.resize(kept);
+        row = 0;
+        w.visit(required_, exclude_, cols, [&](const Block &b) {
+            const Id *ids = static_cast<const Id *>(b.ids);
+            const Bytes *pos = b.col[pos_], *key = key_ == -1 ? nullptr : b.col[key_];
+            for (size_t r = 0; r < b.count; ++r) {
+                const uint32_t h = hash_[row++];
+                if (h == SKIP) continue;
+                Entry e{};
+                e.id = ids[r];
+                std::memcpy(e.p, pos + r * D * 4, D * 4);
+                for (int a = 0; a < D; ++a) e.c[a] = coord(e.p[a]);
+                if (key) std::memcpy(&e.key, key + r * 4, 4);
+                entries_[start_[h + 1]++] = e;
+            }
+        });
+        return kept;
     }
 
 public:
@@ -212,32 +276,9 @@ public:
         uint32_t buckets = 64;
         while (buckets < 2 * n && buckets < (1u << 26)) buckets <<= 1;
         buckets_ = buckets;
-        start_.assign(size_t(buckets) + 1, 0);
-        scratch_.resize(n);
+        start_.assign(size_t(buckets) + 2, 0);
         hash_.resize(n);
-        size_t k = 0;
-        w.visit(required_, exclude_, cols, [&](const Block &b) {
-            const Id *ids = static_cast<const Id *>(b.ids);
-            for (size_t r = 0; r < b.count; ++r) {
-                Entry e{};
-                e.id = ids[r];
-                std::memcpy(e.p, b.col[pos_] + r * size_t(dim_) * 4, size_t(dim_) * 4);
-                bool finite = true;
-                for (int a = 0; a < dim_; ++a) finite = finite && std::isfinite(e.p[a]);
-                if (!finite) continue;
-                for (int a = 0; a < dim_; ++a) e.c[a] = coord(e.p[a]);
-                if (key_ != -1) std::memcpy(&e.key, b.col[key_] + r * 4, 4);
-                uint32_t h = bucket(e.c[0], e.c[1], e.c[2]);
-                scratch_[k] = e;
-                hash_[k] = h;
-                ++start_[h + 1];
-                ++k;
-            }
-        });
-        for (uint32_t b = 0; b < buckets; ++b) start_[b + 1] += start_[b];
-        cursor_.assign(start_.begin(), start_.end() - 1);
-        entries_.resize(k);
-        for (size_t i = 0; i < k; ++i) entries_[cursor_[hash_[i]]++] = scratch_[i];
+        const size_t k = dim_ == 2 ? snapshot<2>(w, cols) : snapshot<3>(w, cols);
         built_ = true;
         if (stats_) { ++stats_->builds; stats_->built += int64_t(k); }
         return int64_t(k);
@@ -247,7 +288,7 @@ public:
     // the boundary included. Nothing for a negative or NaN radius or a non-finite point.
     template<class F> void near(const float *q, float radius, F &&fn) const {
         if (!built_ || !(radius >= 0)) return;
-        for (int a = 0; a < dim_; ++a) if (!std::isfinite(q[a])) return;
+        for (int a = 0; a < dim_; ++a) if (!is_finite(q[a])) return;
         if (stats_) {
             if (dim_ == 2) near_in<2, true>(q, radius, fn);
             else near_in<3, true>(q, radius, fn);

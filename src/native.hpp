@@ -201,7 +201,9 @@ public:
     static constexpr int count = int(sizeof...(Terms));
     Lookup(const World *world, const int *fields) : world_(world), fields_(fields) {}
     template<size_t I> bool get(Id id, typename std::tuple_element_t<I, std::tuple<Terms...>>::type &out) const {
-        return world_->get(id, fields_[I], &out);
+        const Bytes *value = world_->find(id, fields_[I]);
+        if (value) std::memcpy(&out, value, sizeof out); // The binding checked the kind.
+        return value != nullptr;
     }
     static void describe(Term *out) {
         int i = 0;

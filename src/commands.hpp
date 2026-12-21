@@ -175,10 +175,7 @@ public:
                 }
                 case CMD_SET: w.put(r.id, s->target, payload); break;
                 case CMD_ADD: {
-                    alignas(8) Bytes value[16];
-                    if (!w.get(r.id, s->target, value)) break;
-                    add_value(w.kind(s->target), value, payload);
-                    w.put(r.id, s->target, value);
+                    if (Bytes *value = w.find(r.id, s->target)) add_value(w.kind(s->target), value, payload);
                     break;
                 }
             }

@@ -224,8 +224,10 @@ template<class T, int N> void impact(Rows<Read<T>, Read<float>, Read<int32_t>> r
                                      Grids grids, typename per_class<T, N>::type cmd) {
     const bool relative = params[0] == 1.0f;
     float radius[N], inv2[N];
+    bool used[N];
     for (int g = 0; g < N; ++g) {
         radius[g] = params[size_t(1 + g)];
+        used[g] = radius[g] > 0 && is_finite(radius[g]);
         inv2[g] = 1.0f / (radius[g] * radius[g]);
     }
     auto p = rows.template col<0>();
@@ -235,7 +237,7 @@ template<class T, int N> void impact(Rows<Read<T>, Read<float>, Read<int32_t>> r
     for (size_t i = 0; i < rows.size(); ++i) {
         Candidate best;
         for (int g = 0; g < N; ++g) {
-            if (!(radius[g] > 0) || !std::isfinite(radius[g])) continue;
+            if (!used[g]) continue;
             grids[g].near(p[i], radius[g], [&](const Neighbor &n) {
                 if (n.key == team[i] || n.id == ids[i]) return;
                 const Candidate c{n.id, g, relative ? n.d2 * inv2[g] : n.d2};
@@ -299,7 +301,7 @@ template<class T, int N> void sweep(Rows<Read<T>, Read<T>, Read<float>, Read<int
         Candidate best;
         for (int g = 0; g < N; ++g) {
             const float radius = params[size_t(1 + g)];
-            if (!(radius > 0) || !std::isfinite(radius)) continue;
+            if (!(radius > 0) || !is_finite(radius)) continue;
             grids[g].near(mid, radius + half + vmax * dt, [&](const Neighbor &n) {
                 if (n.key == team[i] || n.id == ids[i]) return;
                 T u{};

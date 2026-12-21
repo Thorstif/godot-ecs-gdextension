@@ -60,11 +60,11 @@ int64_t integer(C p) {
     get_variant_to_type_constructor(T(INT))(&x,const_cast<V>(p));
     return x;
 }
+Name *size_name=nullptr; // Lives from init to fini: building a StringName hashes and locks.
 int64_t length(C v){
-    Name size("size");
     Storage result;
     GDExtensionCallError err{};
-    variant_call(const_cast<V>(v),size,nullptr,0,&result,&err);
+    variant_call(const_cast<V>(v),*size_name,nullptr,0,&result,&err);
     auto n=err.error==GDEXTENSION_CALL_OK ? integer(&result) : -1;
     variant_destroy(&result);
     return n;
@@ -221,9 +221,8 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
         case 14: return reply(world.remaining());
         case 11: {
             // Compare in 64 bits: size_t is 32 bits on wasm32 and would truncate the count.
-            if(!world.valid(a[1]) || a[2]<0 || uint64_t(a[2])>uint64_t(world.remaining())) return reply(0);
-            for(int64_t i=0;i<a[2];++i) if(world.spawn(a[1])<=0) return reply(0);
-            return reply(1);
+            if(a[2]<0 || uint64_t(a[2])>uint64_t(world.remaining())) return reply(0);
+            return reply(world.populate(a[1],size_t(a[2])));
         }
         case 9:
         case 13: return reply(-1); // Retired: movement and orbit are registered kernels now.
@@ -316,20 +315,24 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             auto p=ids.n ? static_cast<const Id*>(first_const(I64,&ids.s)) : nullptr;
             return reply(op==25 ? int64_t(world.erase_many(p,size_t(ids.n))) : world.first_dead(p,size_t(ids.n)));
         }
-        case 27: {
+        case 27:
+        case 54: {
+            // required, excluded, pos, prev, facing, scale, [op 54: roll,] alpha, margin,
+            // planes, PackedFloat32Array out. Every column but pos may be -1.
+            const int tail=op==54 ? 8 : 7;
             if(!field_index(a[3])) return reply(0);
-            for(int j=4;j<=6;++j) if(a[j]!=-1 && !field_index(a[j])) return reply(0);
-            if(variant_get_type(args[7])!=T(FLOAT) || variant_get_type(args[8])!=T(FLOAT)) return reply(0);
-            Packed planes(args[9],packed[F32]);
-            if(!planes.ok || planes.n%4 || variant_get_type(args[10])!=packed[F32]) return reply(0);
-            const int64_t n=length(args[10]);
+            for(int j=4;j<tail;++j) if(a[j]!=-1 && !field_index(a[j])) return reply(0);
+            if(variant_get_type(args[tail])!=T(FLOAT) || variant_get_type(args[tail+1])!=T(FLOAT)) return reply(0);
+            Packed planes(args[tail+2],packed[F32]);
+            if(!planes.ok || planes.n%4 || variant_get_type(args[tail+3])!=packed[F32]) return reply(0);
+            const int64_t n=length(args[tail+3]);
             if(n<0) return reply(0);
-            void *buffer=inner(args[10],F32);
+            void *buffer=inner(args[tail+3],F32);
             const float *cull=planes.n ? static_cast<const float*>(first_const(F32,&planes.s)) : nullptr;
             float *dst=n ? static_cast<float*>(first(F32,buffer)) : nullptr;
             size_t kept=0;
-            if(!world.transforms(int(a[3]),a[1],a[2],dst,size_t(n),int(a[4]),int(a[5]),int(a[6]),float(real(args[7])),
-                                 cull,size_t(planes.n/4),float(real(args[8])),&kept))
+            if(!world.transforms(int(a[3]),a[1],a[2],dst,size_t(n),int(a[4]),int(a[5]),int(a[6]),float(real(args[tail])),
+                                 cull,size_t(planes.n/4),float(real(args[tail+1])),&kept,op==54 ? int(a[7]) : -1))
                 return reply(0);
             inst.visible=int64_t(kept);
             variant_destroy(out);
@@ -562,27 +565,6 @@ void dispatch(void*,void *instance,const C *args,GDExtensionInt argc,V out,GDExt
             get_variant_from_type_constructor(packed[I64])(out,&out10.s);
             return;
         }
-        case 54: {
-            // Op 27 with a roll column (-1 for none) after scale.
-            if(!field_index(a[3])) return reply(0);
-            for(int j=4;j<=7;++j) if(a[j]!=-1 && !field_index(a[j])) return reply(0);
-            if(variant_get_type(args[8])!=T(FLOAT) || variant_get_type(args[9])!=T(FLOAT)) return reply(0);
-            Packed planes(args[10],packed[F32]);
-            if(!planes.ok || planes.n%4 || variant_get_type(args[11])!=packed[F32]) return reply(0);
-            const int64_t n=length(args[11]);
-            if(n<0) return reply(0);
-            void *buffer=inner(args[11],F32);
-            const float *cull=planes.n ? static_cast<const float*>(first_const(F32,&planes.s)) : nullptr;
-            float *dst=n ? static_cast<float*>(first(F32,buffer)) : nullptr;
-            size_t kept=0;
-            if(!world.transforms(int(a[3]),a[1],a[2],dst,size_t(n),int(a[4]),int(a[5]),int(a[6]),float(real(args[8])),
-                                 cull,size_t(planes.n/4),float(real(args[9])),&kept,int(a[7])))
-                return reply(0);
-            inst.visible=int64_t(kept);
-            variant_destroy(out);
-            get_variant_from_type_constructor(packed[F32])(out,buffer);
-            return;
-        }
         case 55: {
             // field, PackedInt64Array refs, packed output of the field's kind sized
             // like refs. Validity is kept for op 56.
@@ -696,6 +678,7 @@ void report_kernels(){
 void init(void*,GDExtensionInitializationLevel level){
     if(level!=GDEXTENSION_INITIALIZATION_SCENE) return;
     report_kernels();
+    size_name=new Name("size");
     Name type("SimStorage"),parent("RefCounted"),method("op"),blank("");
     GDExtensionClassCreationInfo6 info{};
     info.is_exposed=true;
@@ -718,6 +701,8 @@ void fini(void*,GDExtensionInitializationLevel level){
     if(level==GDEXTENSION_INITIALIZATION_SCENE){
         Name type("SimStorage");
         classdb_unregister_extension_class(library,type);
+        delete size_name;
+        size_name=nullptr;
     }
 }
 }
