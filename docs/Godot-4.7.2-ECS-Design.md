@@ -1,10 +1,10 @@
 # A GDExtension ECS for Godot 4.7.2
 
-**Engineering proposal · Revision 4 · 20 December 2026**
+**Design · Revision 4 of 20 December 2026, updated 21 December 2026 to match the code**
 
-> **Implementation note (20 December 2026).** The Flecs backend has since been removed. The implementation uses its own dense archetype storage behind the same World API in src/world.hpp. Flecs references below describe the original proposal, not the current code.
+> **Status.** This describes the design as built. Parts that are goals or not built yet say so. The README covers day-to-day use.
 
-> Ship the ECS as one C++ GDExtension per target. Link Flecs and native game systems into that library, use the stock Godot editor, and qualify single-threaded web exports on phones first.
+> Ship the ECS as one C++ GDExtension per target. Link native game systems into that library, use the stock Godot editor, and qualify single-threaded web exports on phones first.
 
 ### Decision and scope
 
@@ -12,14 +12,14 @@ The target is a shared foundation for games with many active entities. A swarm, 
 
 | Decision | Reason | Cost accepted |
 |---|---|---|
-| Flecs 4.2.0 by default | Mature archetype storage, queries and entity recycling | Pin and test a native dependency |
+| Own dense archetype storage | A few hundred lines to audit, no native dependency, small binaries | Queries, recycling and tooling are ours to build and test |
 | GDExtension C API | Reuse a drop-in addon and rebuild native code independently of Godot | Package binaries per target and match the web toolchain |
 | Native systems plus packed script batches | Keep the busiest loops native and give scripts bulk access | Explicit copying and validation |
 | A world per simulation | Independent tests, scenes and previews | Every external handle needs a world identity |
 
 ### What ships first
 
-One headless simulation, a 2D presentation sample and a minimal 3D instancing sample. All three use the same core. The first release includes native components and script-defined numeric values, tags, queries, ordered fixed steps, command buffers, events and diagnostic counters. Scenes and game assets stay in the project.
+One headless simulation, a 2D presentation sample and a minimal 3D instancing sample. All three use the same core. It includes script-defined numeric values and tags, native systems, queries, ordered fixed steps, command buffers, events, spatial grids and per-system profiling. Scenes and game assets stay in the project.
 
 **Deferred scope.** General physics, networking, save formats, a custom inspector, runtime code generation, worker scheduling and a static engine adapter each need their own use case. None is a prerequisite for the initial build. Godot Turbo is an audit reference only. No Turbo code is required.
 
@@ -32,42 +32,49 @@ One headless simulation, a 2D presentation sample and a minimal 3D instancing sa
 | 07 to 09 | How does the extension load, build and run in browsers? |
 | 10 to 12 | How do we test and decide whether to ship? |
 
-**Validation status.** Both Linux backends passed 58 Godot checks. The Flecs web export passed both numerical fixtures in desktop Chromium with isolation on and off. Physical phones remain a release gate. The design includes future work beyond the supplied implementation.
+**Validation status.** The current build passes 227 Godot checks on Windows, and CI runs the full suite on Linux and both numerical fixtures in desktop Chromium with isolation on and off. Physical phones remain a release gate.
 
 ## 01   Architecture and ownership
 
-> Godot drives time and presentation. Each world owns one Flecs registry or dense store and the data needed to advance it. The core can run in a test executable without loading Godot.
+> Godot drives time and presentation. Each world owns one dense store and the data needed to advance it. The core can run in a test executable without loading Godot.
 
 ### Dependency boundaries
 
 | Layer | Owns | May depend on |
 |---|---|---|
 | Game project | Rules, assets, scenes, input mapping | Public Godot API and optional native game package |
-| GDExtension adapter | ClassDB bindings, handle validation, script callbacks, packed arrays | Public Godot C ABI and simulation core |
+| GDExtension adapter | SimStorage binding, argument validation, packed arrays | Public Godot C ABI and simulation core |
 | Presentation adapters | Visibility, instance mapping, transform buffers and render resources | Read-only snapshots and Godot servers |
-| Simulation core | World lifetime, schema registry, query plans, ordered schedule, commands | Flecs and C++ standard library |
-| Flecs | Entity generations, archetype tables, component storage and matching | Pinned upstream distribution |
+| Simulation core | World lifetime, entity generations, archetype tables, grids, kernel registry, native command log | C++ standard library |
+| GDScript facade | Names, system schedule, script batches, script command log, events | GDExtension adapter |
 
 ### Source layout in this release
 
 ```text
-src/world.hpp             Flecs and dense storage, movement and extraction
+src/world.hpp             Dense archetype storage and transform extraction
+src/grid.hpp              Spatial grids and nearest queries
+src/native.hpp            Typed native system API and kernel registry
+src/commands.hpp          Deferred native commands and event channels
+src/builtin_systems.cpp   Built-in kernels
 src/extension.cpp         SimStorage registration and packed array bridge
+systems/                  Extra kernels compiled into the library
+examples/project_kernel/  Kernels kept in a game's own repository
 gdextension_interface.h   Generated by the stock 4.7.2 editor
-third_party/flecs/        Flecs 4.2.0 distribution, checksums and license
 demo/addons/sim_ecs/      Typed GDScript API, extension manifest, binaries
 demo/main.gd              2D and 3D MultiMesh examples
 demo/parity.gd            Fixed-step numerical fixtures
 tests/                    Native checks and browser smoke test
 build.sh, web.sh          Compilation and single-threaded web export
+build-windows.ps1         MSVC build
+test.sh, test-windows.ps1 Build and full test runs
 ```
 
 ### World lifecycle
 
 1. A scene-owned driver constructs an **EcsWorld** GDScript RefCounted wrapper. It owns the native world. Avoid a global server with an implicit current world.
-2. Register packages and schemas, compile queries, then freeze the schedule. All names resolve during setup. Invalid bindings fail before the first tick.
-3. The driver passes input and advances the world. A presentation adapter reads completed snapshots. It never receives mutable Flecs pointers.
-4. On shutdown, refuse new steps, disconnect callbacks, release adapter RIDs, finalize queries, then destroy the Flecs world and invalidate its handles. Repeated close calls are safe.
+2. Define values, resources, prefabs, grids and systems, then freeze the schedule. Names resolve during setup. Invalid bindings fail before the first tick.
+3. The driver passes input and advances the world. A presentation adapter reads completed snapshots. It never receives pointers into the storage.
+4. On shutdown, refuse new steps, disconnect callbacks, release adapter RIDs, then destroy the native world and invalidate its handles. Repeated close calls are safe.
 
 The current wrapper owns the schedule, commands and script batches. The native storage owns the hot loops. An explicit close breaks cycles involving Callables that capture their owner. Keep weak references to scene objects where possible. If a scene requests closure inside a callback, finish or discard the current batch and close at the next safe boundary.
 
@@ -75,29 +82,29 @@ The current wrapper owns the schedule, commands and script batches. The native s
 
 ### Keep the common path small
 
-Flecs groups entities with the same component set into tables. Each component has a contiguous column within a table. A Position3 containing three floats is still an array of triples. Splitting x, y and z into separate columns is a workload-specific optimization. Do not impose a second chunk allocator or fixed game archetypes above Flecs.
+Entities with the same component set share a table. Each component has a contiguous column within a table, and removal swaps the last row into the gap. A VEC3_F32 value is still an array of triples. Splitting x, y and z into separate columns is a workload-specific optimization. Do not add a second chunk allocator or fixed game archetypes on top.
 
 | Data | Native representation | Script representation |
 |---|---|---|
 | Tag | Presence only | Query filter |
 | Scalar | i32, i64 or f32 | PackedInt32Array, PackedInt64Array or PackedFloat32Array |
 | Position or velocity | Two or three f32 values | PackedVector2Array or PackedVector3Array |
-| Entity reference | World-local Flecs ID | World-owned token or a packed column of tokens |
+| Entity reference | World-owned token in an I64 column | The same token, or a packed column of them |
 | Asset reference | Validated integer key | Lookup in a project-owned resource table |
 
 Use explicit conversion for vector types. Never assume identical padding, precision or binary layout between a Godot build and an independent C++ struct. Keep strings, Resources and callbacks outside numerical columns.
 
 ### Identity that survives recycling
 
-Use Flecs IDs internally. For GDScript, allocate a positive signed 64-bit token only when an entity crosses the boundary. The proposed layout uses 20 bits for a process-unique world serial, 19 for a slot generation and 24 for a slot index. Reserve zero. Resolve a token by checking the world serial, slot bounds, generation and Flecs liveness. Map exposed IDs back to slots so repeated exports reuse the same token.
+One positive signed 64-bit token identifies an entity in native code and in scripts: 20 bits for a process-unique world serial, 19 for a slot generation and 24 for a slot index. Zero is reserved. Resolving a token checks the world serial, slot bounds and generation. The slot then gives the entity's table and row directly.
 
-Recycle slots after destruction, increment the generation and retire a slot before wraparound. Never recycle world serials in a process. Report exhaustion explicitly. This scheme adds memory and lookup costs, so omit entity tokens from batches that only transform data. Saves and network identities need separate stable keys.
+Slots are recycled after destruction with the next generation, and a slot is retired before its generation wraps. World serials are never reused in a process. Exhaustion is reported explicitly. Tokens do not survive a run: saves and network identities need separate stable keys.
 
 ### Registration contract
 
-**M2 prioritizes reuse across games.** Ship C++ components plus define_value for a single built-in scalar or vector. Each call creates a distinct named component ID backed by a prevalidated layout. Position and Velocity may share a representation without sharing an ID. This lets a jam project add values without rebuilding native code.
+**Reuse across games.** define_value names a single built-in scalar, vector or tag, up to 60 per world. Each distinct name is its own component. Position and Velocity may share a representation without sharing an ID. A project can add values without rebuilding native code, and native kernels bind their typed terms to these names at registration.
 
-Bind names and IDs per world. An identical definition is idempotent. Reject conflicting names, unknown types and post-freeze changes. Use explicit native field descriptors for script access to C++ structs. Test every supported conversion.
+Names and IDs belong to one world. An identical definition is idempotent. Conflicting kinds, unknown types and changes after freeze are rejected.
 
 **Defer arbitrary runtime structs.** Add compound schemas only when a project needs them. Require ordered fields, checked offsets and alignment, size limits and version checks. Reject oversized definitions before registration. Never truncate a schema.
 
@@ -109,70 +116,67 @@ Bind names and IDs per world. An identical definition is idempotent. Reject conf
 
 | Stage | Operations | Visibility |
 |---|---|---|
-| 1 · Input | Drain a bounded command queue in submission order | External spawns and edits participate now |
-| 2 · Simulate | Run ordered native and script systems | Direct value writes reach subsequent systems |
-| 3 · Commit | Apply queued structural changes after iterators close | New members join queries on the next tick |
-| 4 · Extract | Gather state and compact events from the completed world | Rendering sees committed survivors and spawns |
-| 5 · Publish | Release snapshots and notify Godot listeners | Listener commands target the next tick |
+| 1 · Input | Between steps, apply script commands and column writes at once | External spawns and edits participate in the next step |
+| 2 · Simulate | Run ordered native systems, grid rebuilds and script systems | Direct value writes reach subsequent systems |
+| 3 · Commit | Replay the script command log, then the native one | New members join queries on the next tick |
+| 4 · Publish | Make this step's events readable | Listener commands target the next tick |
+| 5 · Extract | Build transform buffers on request, usually once per drawn frame | Rendering sees committed survivors and spawns |
 
-Use a thin ordered list of compiled Flecs queries and system functions. Declare component reads, writes, exclusions and explicit before/after constraints. Topologically sort once with registration order as the tie-breaker. Reject cycles with an actionable dependency path. A read/write conflict without an explicit edge uses that stable order and emits a development warning.
+The schedule is an ordered list of systems, each with its reads, writes, exclusions and explicit predecessors. It is sorted once, at freeze, with registration order as the tie-breaker. Cycles and unknown predecessors fail there. Systems that touch the same column without an explicit edge run in that stable order.
 
 ### One owner for structural changes
 
-The framework owns one bounded command log. Flecs applies validated mutations immediately at safe boundaries. Never call progress or open a second Flecs defer scope for this path. Direct structural mutation is unavailable to systems.
+The framework owns two bounded command logs: one for scripts and one for native kernels. Both are checked before either is applied, so a failed step applies neither. Direct structural mutation is unavailable to systems.
 
-- Capture owned payloads in order. A pending spawn gets a ticket scoped to this log. Mark the log length before each script system so failed calls can discard their suffix.
-- After all iterators close, preflight the log against a temporary view of touched entities and component membership. Include prior commands in that view. Reject a set on a missing component. Ignore duplicate destroys and reject subsequent writes to dead entities.
-- Reserve required storage, apply valid commands in order and resolve tickets. Overflow or invalid input faults the step before replay. A queued destroy stays visible until commit. Use an active field for earlier exclusion.
-
-[Flecs deferral](https://www.flecs.dev/flecs/group__commands.html) queues operations until defer_end. We need to discard failed script work and check ordered membership before replay. A second queue would duplicate storage and obscure visibility. Revisit only if parity tests prove equivalent behavior.
+- Capture owned payloads in order. A pending spawn gets a ticket that resolves after the step. If any system fails, the whole step's commands and events are discarded.
+- After the last system, preflight the script log against a temporary view of touched entities and component membership. Include prior commands in that view. Reject a set on a missing component. Ignore duplicate destroys and reject subsequent writes to dead entities.
+- Check spawn capacity for both logs, apply commands in order and resolve tickets. Overflow or invalid input faults the step before replay. A queued destroy stays visible until commit. Use an active field for earlier exclusion. Native commands on entities that have died since are skipped, since two projectiles may hit the same target in one step.
 
 **Clock.** Godot drives fixed steps at [60 Hz by default](https://docs.godotengine.org/en/4.7/classes/class_engine.html). Use the configured delta. Reset standalone catch-up on resume and cap it at four steps. The 64 Hz fixture runs offline.
 
 ## 04   Queries and the native API
 
-### Compile once, iterate by table
+### Resolve once, iterate by table
 
-Build a world-local query plan from component IDs, access modes, exclusions and requested output fields. Cache the Flecs query and the mapping from terms to columns. Refresh the iterator for every execution. Never retain table rows, raw pointers, spans or a serialized result between executions.
+A query is a pair of bit masks: required and excluded components. Names resolve to masks and column indices once, at registration. Each run visits the matching tables in a fixed order. Never retain table rows or raw pointers between executions.
 
-For the first version, require owned, dense, mandatory data terms. Allow tags and negative filters. Reject inherited, shared, optional or sparse data terms in the bulk API until it can represent missing and shared values correctly. A query with no matches produces no batch callbacks.
+Every term is a mandatory, dense column. Tags and exclusions filter. There are no optional, shared or inherited terms. A query with no matches produces no batch callbacks.
 
 ### Example native system
 
-The following C++ illustrates the proposed wrapper contract. The wrapper resolves columns once per table and exposes bounded views for the lifetime of the callback. The native package registers these value types before creating the plan.
+A kernel is a captureless function over the rows of one table. A static Registrar adds it to the library, and scripts bind its terms to columns by name with add_native_system.
 
 ```cpp
-struct Position2 { float x, y; };
-struct Velocity2 { float x, y; };
+#include "native.hpp"
 
-auto move = world.query<Write<Position2>, Read<Velocity2>>();
-world.add_system("move", move, [](TableView rows, float dt) {
-    auto p = rows.write<Position2>();
-    auto v = rows.read<Velocity2>();
-    for (size_t i = 0; i < rows.size(); ++i) {
-        p[i].x += v[i].x * dt;
-        p[i].y += v[i].y * dt;
-    }
-});
+static const sim::Registrar drift{"drift_vec2",
+    [](sim::Rows<sim::Write<sim::Vec2>, sim::Read<sim::Vec2>> rows, float dt, sim::Params) {
+        auto p = rows.col<0>();
+        auto v = rows.col<1>();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            p[i].x = p[i].x + v[i].x * dt;
+            p[i].y = p[i].y + v[i].y * dt;
+        }
+    }};
 ```
 
-In the backend, own each query through an RAII object. Translate each term to its resolved Flecs component and access mode. Advance through matching tables, check field availability, then call the function once per nonempty view. End an aborted iterator explicitly as required by the selected Flecs API. Keep the world alive until all query cleanup has finished.
+The library checks the column count, kinds and distinctness on every run, then calls the kernel once per nonempty matching table. Optional arguments add grids, world resources, lookups by token and deferred commands. See [systems/README.md](../systems/README.md).
 
 ### Snapshot semantics
 
 **IDs and values are independent requests.** An IDs-only call gathers tokens. A data request reads the current columns. Neither marks another result valid. A caller may modify its returned snapshot without affecting subsequent calls.
 
-Direct native writes are visible to later reads even if no observer fired. If a package depends on Flecs change notifications, implement and test modified notifications separately. Never infer snapshot freshness solely from structural events.
+Direct native writes are visible to later reads. There are no change notifications, so never infer that a snapshot is still current from structural events alone.
 
 **Binding rule.** No Godot calls inside the native row loop. Resolve resources, commands and callbacks at table or system boundaries.
 
-**Allocation target.** Once warmed up, movement over a stable set should perform zero bridge heap allocations per entity. Instrument this independently of Flecs table changes, script copies and presentation costs.
+**Allocation target.** Once warmed up, movement over a stable set should perform zero bridge heap allocations per entity. Instrument this independently of table changes, script copies and presentation costs.
 
 ## 05   GDScript and packed batches
 
-### A proposed script interface
+### The script interface
 
-This example uses two single-field vector components. The script owns the world and its setup. Production callers check the returned setup status before stepping. The GDExtension binds these methods through ClassDB.
+This example uses two single-field vector components. The script owns the world and its setup. Production callers check the returned setup status before stepping. EcsWorld and EcsBatch are GDScript classes over the native storage.
 
 ```gdscript
 var world := EcsWorld.new()
@@ -199,10 +203,10 @@ func _physics_process(dt: float) -> void:
 
 ### Stage a complete script system
 
-1. Count matching rows, reserve scratch space and checkpoint the command and event logs. Keep membership and row order fixed until commit. Give each synchronous main-thread call owned inputs for up to 512 rows. Expire the batch on return.
+1. Count matching rows, check the scratch limit and gather the columns. Keep membership and row order fixed until commit. Give each synchronous main-thread call owned inputs for up to 512 rows. Expire the batch on return.
 2. Validate the return status and exactly one correctly typed, sized submission per writable column. Copy each output into system scratch. Reject late submits, yielding, recursive steps and writes through other world APIs.
 3. After every batch passes, preflight all destinations and scatter using a second traversal in the same order. Release scratch for reuse. Only then may the next system see these changes.
-4. On failure discard all staged outputs, commands and events from this system. Fault the tick and withhold publication. Earlier systems remain applied. See section 10 for recovery and memory limits.
+4. On failure discard this system's staged outputs and the whole step's commands and events. Fault the tick and withhold publication. Earlier systems remain applied. See section 10 for recovery and memory limits.
 
 ### Failure injection test
 
@@ -221,6 +225,8 @@ Use 1,025 rows in one table. Submit valid changes and emit one event and one spa
 | MultiMesh 3D | Repeated meshes and distant units | Start with 32 m cells, mesh, material and LOD |
 
 ### Extraction and upload
+
+transforms() builds a MultiMesh buffer from the current columns, with optional interpolation, facing, scale and roll, and draw() uploads it. Culling is per row, against a rectangle, a box or a set of planes. The steps below are guidance for a full adapter; spatial grouping into cells is not built.
 
 1. At the end of a successful tick, gather renderable data into a completed snapshot. Include transform, visual key, interpolation identity and optional tint. Keep a previous snapshot only for interpolated entities.
 2. At render time, cull regions against the camera. Pack surviving instances into reusable buffers. Keep the mapping from instance index to entity valid for that submission only.
@@ -245,7 +251,7 @@ Run the same movement package in a headless test and a 2D scene. Add a 3D packag
 
 ### Build one library per target
 
-Compile the C++17 core, Flecs C distribution and Godot C ABI bridge into one library. Use the dense backend to exercise the same frontend without Flecs. Current native kernels cover linear movement and orbit integration. A new native kernel requires rebuilding the extension. A future registration API should decouple these kernels from the bridge dispatch table.
+Compile the C++17 core, the kernels and the Godot C ABI bridge into one library. Built-in kernels cover movement, orbit, damping, copying, separation, bounds, firing, hits, swept hits, lifetimes, deaths and gathering. Adding a kernel means adding a source file and rebuilding. The bridge does not change.
 
 ### Entry point and registration
 
@@ -254,27 +260,25 @@ Compile the C++17 core, Flecs C distribution and Godot C ABI bridge into one lib
 3. Keep the numeric op method private to the wrapper. EcsWorld and EcsBatch are GDScript classes. Register game-specific operations through that typed API. The scheduler calls into C++ once per native system.
 4. Release callbacks and instance buffers on scene teardown. Close each world before unloading code. Disable live reloading. Run prepare.py before a clean import so Godot sees the extension before scanning scripts.
 
-### Planned desktop inspection
+### Inspection
 
-Enable [Flecs Explorer](https://www.flecs.dev/flecs/md_docs_2FlecsRemoteApi.html) for the selected desktop debug world. Bind REST explicitly to 127.0.0.1 on a per-world port. Register names for queries and component metadata. Service requests between ticks with the pinned REST API, without running the Flecs scheduler. Restrict access to inspection and reject mutation requests. If the listener cannot be restricted, leave it disabled and report why.
-
-Close the listener before destroying the world. Disable REST for web, releases, tests and benchmarks. Verify that Explorer lists the sample entities and named queries while the custom scheduler runs.
+set_profiling and profile() report rows, bytes, queries, commands and times per system and per grid. There is no entity inspector. If one is built, serve it between ticks, keep it read-only, and leave it out of web and release builds.
 
 ### Bulk memory contract
 
 For extraction, resize the packed array before calling the bridge. Use the C ABI array index functions once at offset zero for each nonempty buffer. Use a const accessor for inputs. Never retain either pointer across resizing, callbacks or a change of ownership. Use explicit conversion when the core and engine layouts differ.
 
-**Boundary counters.** Record callbacks, table slices, bytes gathered and scattered, render submissions and time spent outside the core. A native integrate-only benchmark should show one step call per tick and zero script callbacks.
+**Boundary counters.** The profile records callbacks, bytes gathered and staged, and time inside and outside the core. A native integrate-only benchmark should show one step call per tick and zero script callbacks.
 
 ## 08   Packaging and reproducible builds
 
 ### Version lock
 
-Use the [standard Godot 4.7.2 release](https://godotengine.org/download/archive/4.7.2-stable/) and its matching template bundle. The tested Linux editor reports ed1daf0bf. Emscripten 4.0.20 matches the web runtime’s reported compiler. Flecs 4.2.0 is vendored with SHA-256 checksums. Build with the supplied shell scripts or the Windows PowerShell recipe.
+Use the [standard Godot 4.7.2 release](https://godotengine.org/download/archive/4.7.2-stable/) and its matching template bundle. The tested Linux editor reports ed1daf0bf. Emscripten 4.0.20 matches the web runtime’s reported compiler. There are no other dependencies. Build with the supplied shell scripts, or build-windows.ps1 on Windows. Each build writes a manifest with its commit, compiler and registered kernels.
 
 ### Addon manifest
 
-Place the descriptor at res://addons/sim_ecs/sim_ecs.gdextension. Include a binary for the editor host as well as one for every export target. The source archive includes Linux x86-64 and Wasm binaries. The Windows and macOS recipes require local builds.
+Place the descriptor at res://addons/sim_ecs/sim_ecs.gdextension. Include a binary for the editor host as well as one for every export target. Binaries are not in the repository: build them locally, or take the Linux, Windows and web ones from the CI artifacts. macOS needs a local build. Ship only binaries whose manifests name the same commit.
 
 ```ini
 [configuration]
@@ -288,23 +292,23 @@ macos="res://addons/sim_ecs/bin/sim_ecs.dylib"
 web.wasm32="res://addons/sim_ecs/bin/sim_ecs.wasm"
 ```
 
-### Build and test from the archive root
+### Build and test from the repository root
 
 Set GODOT to the 4.7.2 executable, or ensure godot resolves to it. Activate Emscripten and install the matching web templates before web.sh. The browser smoke test needs Python Playwright and Chromium.
 
 ```bash
-python3 prepare.py demo
-bash test.sh dense
-bash test.sh flecs
-bash web.sh flecs
+bash test.sh
+bash web.sh
 python3 tests/browser.py
 ```
 
-Use the stock editor to import demo/project.godot. The included extension list seeds the first scan. After clearing the import cache run prepare.py again. The helper preserves other addon entries.
+On Windows run ./test-windows.ps1 instead of test.sh.
+
+Use the stock editor to import demo/project.godot. The build scripts seed the extension list for the first scan. After clearing the import cache run prepare.py. The helper preserves other addon entries.
 
 The Web preset enables extensions and mobile texture support. Enable textures/vram_compression/import_etc2_astc in the rendering section of the project. Otherwise this editor can reject the preset without identifying the missing setting.
 
-Distribute the descriptor, platform libraries, corresponding build labels and licenses together. The browser ZIP is a ready-to-serve export. The project ZIP contains the source and build tools.
+Distribute the descriptor, platform libraries, manifests, build labels and licenses together.
 
 ## 09   Mobile web qualification
 
@@ -314,7 +318,7 @@ Distribute the descriptor, platform libraries, corresponding build labels and li
 
 Use the stock editor and install its matching export templates. Choose the Compatibility renderer. In the Web preset set variant/extensions_support=true and variant/thread_support=false. Confirm the exporter selects a dynamic-linking template and includes the extension. If the installed set lacks that variant, obtain or build a matching template with dlink_enabled=yes and threads=no. The ECS remains a separate library in that case.
 
-Serve the complete export over HTTPS with application/wasm for Wasm files. Keep the engine, side modules, scripts and assets on the same build revision. Test a clean browser profile before testing warm caches. Leave REST, profiling and ECS worker startup disabled.
+Serve the complete export over HTTPS with application/wasm for Wasm files. Keep the engine, side modules, scripts and assets on the same build revision. Test a clean browser profile before testing warm caches. Leave profiling off.
 
 | Test | Evidence to capture |
 |---|---|
@@ -326,7 +330,7 @@ Serve the complete export over HTTPS with application/wasm for Wasm files. Keep 
 
 ### Identity in the test matrix
 
-The current run ID combines a short SHA-256 of the extension binary, preset label and observed crossOriginIsolated state. Record engine, host, compiler, device and revision separately. Desktop uses n/a. The HTML shell logs the build before Wasm loads. Desktop Chromium 151 passed on loopback with both coi=false and coi=true. This leaves real phones and embedded hosting unverified.
+The current run ID combines a short SHA-256 of the extension binary, preset label and observed crossOriginIsolated state. Record engine, host, compiler, device and revision separately. Desktop uses n/a. The HTML shell logs the build before Wasm loads. CI checks desktop Chromium on loopback with both coi=false and coi=true. An earlier build ran on a physical iPhone over ordinary HTTPS, but its parity line was not recorded. This leaves the current build on phones, and embedded hosting, unverified.
 
 ### Diagnose before switching integrations
 
@@ -383,11 +387,11 @@ The first two cases come directly from the Turbo review. The earlier probes exer
 | Schema bounds | Reject duplicate names, overflow and an oversized layout. No partial type appears. |
 | Structural changes | Spawn and destroy while iterating. Verify the precise tick of visibility, stable command order and invalid ticket diagnostics. |
 | Script errors | Fail the final batch after earlier valid submissions. No value, event or command from that system survives. Reject late submit and reentry. |
-| Web startup | Run two worlds for 600 ticks without ECS workers or REST. Record isolation state and verify resume. Track non-isolated hosting separately. |
+| Web startup | Run two worlds for 600 ticks without worker threads. Record isolation state and verify resume. Track non-isolated hosting separately. |
 
 ### Benchmark plan
 
-Compare raw Flecs and the extension using the same explicit query iterator, kernel, table layout, schedule and step count. Neither uses the Flecs pipeline. In one harness, time matched native loops and then measure Godot dispatch separately. Match compiler flags, seeds and target. Disable rendering and Explorer. Check results outside timed regions. Report packed GDScript and scripted batches separately.
+Compare a bare C++ loop and the extension using the same kernel, table layout, schedule and step count. In one harness, time matched native loops and then measure Godot dispatch separately. Match compiler flags, seeds and target. Disable rendering. Check results outside timed regions. Report packed GDScript and scripted batches separately. demo/benchmark.gd covers the Godot side; the rest of this plan has not been run.
 
 | Workload | Sweep | What it isolates |
 |---|---|---|
@@ -407,8 +411,8 @@ Warm up for five seconds and capture five 30-second runs. Report median and p95 
 | Milestone | Deliverable | Exit criterion |
 |---|---|---|
 | M0 · Portability | Exact and drift tests in the same single-threaded export | Both fixtures pass on physical iOS Safari and Android Chrome with run IDs |
-| M1 · Core | Identity, native types, scheduling, commands and query plans | Lifetime, ordering and schema tests pass without Godot |
-| M2 · Bridge | Named scalar/vector values, system staging and Explorer | Check both query orders, failed final batches, inspection and scratch limits |
+| M1 · Core | Identity, native types, scheduling, commands and queries | Lifetime, ordering and schema tests pass without Godot |
+| M2 · Bridge | Named scalar/vector values, system staging and profiling | Check both query orders, failed final batches and scratch limits |
 | M3 · Presentation | Optional 2D and 3D samples | Same core runs headless and with either adapter. No per-entity node requirement |
 | M4 · Release | Pinned builds, examples, measurements and upgrade notes | Browser matrix completed and performance limits documented |
 
@@ -426,7 +430,7 @@ Archive the artifact and run IDs, compiler manifest, browser and device versions
 
 ### Additions after Revision 4
 
-The PDF is Revision 4. Later work, driven by a large-fleet showcase, is opt-in and leaves the tick above unchanged. [change-plan-results.md](change-plan-results.md) gives the semantics, compatibility checks and measurements for each item:
+Later work, driven by a large-fleet showcase, is opt-in and leaves the tick above unchanged. [change-plan-results.md](change-plan-results.md) gives the semantics, compatibility checks and measurements for each item.
 
 - Per-system and per-grid profiling (counters or times), off by default, which never changes results.
 - Bounded nearest selection, plus impacts that land one hit per projectile across up to four target classes, swept contact for fast projectiles, and death events that carry the token, position and velocity.
@@ -438,5 +442,4 @@ The PDF is Revision 4. Later work, driven by a large-fleet showcase, is opt-in a
 ### Primary references
 
 - Godot 4.7.2 · [C++ GDExtension](https://docs.godotengine.org/en/4.7/tutorials/scripting/cpp/gdextension_cpp_example.html) · [Packed arrays](https://docs.godotengine.org/en/4.7/tutorials/scripting/cpp/core_types.html) · [Web compilation](https://docs.godotengine.org/en/4.7/engine_details/development/compiling/compiling_for_web.html) · [Web export](https://docs.godotengine.org/en/4.7/tutorials/export/exporting_for_web.html) · [Array](https://docs.godotengine.org/en/4.7/classes/class_array.html) · [MultiMesh](https://docs.godotengine.org/en/4.7/classes/class_multimesh.html)
-- Flecs · [4.2.0 release](https://github.com/SanderMertens/flecs/releases/tag/v4.2.0) · [Manual](https://www.flecs.dev/flecs/md_docs_2Manual.html) · [Versioned query guide](https://github.com/SanderMertens/flecs/blob/v4.2.0/docs/Queries.md)
-- Turbo review · [Batch flush](https://github.com/callmefloof/godot-turbo/blob/main/ecs/flecs_types/flecs_script_system.cpp#L363-L371) · [Query caches](https://github.com/callmefloof/godot-turbo/blob/main/ecs/flecs_types/flecs_query.cpp#L327-L361) · [World initialization](https://github.com/callmefloof/godot-turbo/blob/main/ecs/flecs_types/flecs_server.cpp#L1295-L1322). These branch links can change.
+- Turbo review · [godot-turbo](https://github.com/callmefloof/godot-turbo)
