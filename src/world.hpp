@@ -193,6 +193,23 @@ public:
         for(size_t k=0;k<n;++k) if(mask(ids[k])<0) return int64_t(k);
         return -1;
     }
+    // Copies field i of each referenced entity into out (n values, in the order
+    // of refs) and sets valid[k] to 1 where refs[k] is a live entity of this
+    // world that has the field, else to 0 with out[k] zeroed. Returns how many
+    // were valid, or -1 (writing nothing) if i is not a value field.
+    int64_t gather(const Id *refs, size_t n, int i, void *out, int32_t *valid) const {
+        const size_t w=size(i);
+        if(!w || (n && (!refs || !out || !valid))) return -1;
+        auto *dst=static_cast<Bytes*>(out);
+        int64_t found=0;
+        for(size_t k=0;k<n;++k) {
+            const bool ok=get(refs[k],i,dst+k*w);
+            if(!ok) std::memset(dst+k*w,0,w);
+            valid[k]=ok;
+            found+=ok;
+        }
+        return found;
+    }
     template<class F> void visit(Mask required, Mask exclude, Mask columns, F fn) {
         if(!valid(required|exclude|columns) || (columns & ~required)) return;
         for(auto &[m,t] : tables) {
@@ -228,6 +245,9 @@ public:
     //           3D: VEC3 direction, which the mesh's -Z axis is turned toward.
     //           A zero direction leaves the basis unrotated.
     //   scale   F32 uniform scale.
+    //   roll    3D only, with facing: F32 angle in radians about the mesh's
+    //           local Z axis after facing, the same as
+    //           Basis.looking_at(facing) * Basis(Vector3.BACK, roll).
     // planes: plane_count planes of 4 floats (normal x, y, z, d). A row is kept
     // only if normal . p - d <= margin for every plane, where p is the drawn
     // position (z = 0 in 2D). Kept rows are packed at the front of dst and the
@@ -237,14 +257,15 @@ public:
     bool transforms(int pos, Mask m, Mask ex, float *dst, size_t n,
                     int prev = -1, int facing = -1, int scale = -1, float alpha = 1.0f,
                     const float *planes = nullptr, size_t plane_count = 0, float margin = 0.0f,
-                    size_t *visible = nullptr) {
+                    size_t *visible = nullptr, int roll = -1) {
         const int pk=kind(pos);
         if((pk!=V2 && pk!=V3) || !valid(m|ex) || !(alpha>=0.0f && alpha<=1.0f)) return false;
         if(prev!=-1 && kind(prev)!=pk) return false;
         if(facing!=-1 && !(pk==V2 ? (kind(facing)==F32 || kind(facing)==V2) : kind(facing)==V3)) return false;
         if(scale!=-1 && kind(scale)!=F32) return false;
+        if(roll!=-1 && (pk!=V3 || facing==-1 || kind(roll)!=F32)) return false;
         Mask cols=bit(pos);
-        for(int f : {prev, facing, scale}) if(f!=-1) cols|=bit(f);
+        for(int f : {prev, facing, scale, roll}) if(f!=-1) cols|=bit(f);
         m|=cols;
         if(m & ex) return false;
         const size_t dim=pk==V2 ? 2 : 3;
@@ -301,6 +322,17 @@ public:
                         y[0]=z[1]*x[2]-z[2]*x[1];
                         y[1]=z[2]*x[0]-z[0]*x[2];
                         y[2]=z[0]*x[1]-z[1]*x[0];
+                    }
+                    if(roll!=-1) {
+                        // Turn x and y about z: x' = c x + s y, y' = c y - s x.
+                        float angle;
+                        std::memcpy(&angle,b.col[roll]+row*4,4);
+                        const float c=std::cos(angle), s=std::sin(angle);
+                        for(int a=0;a<3;++a) {
+                            const float xa=x[a], ya=y[a];
+                            x[a]=c*xa+s*ya;
+                            y[a]=c*ya-s*xa;
+                        }
                     }
                 }
                 // Row-major 2x4 (2D) or 3x4 (3D), as MultiMesh expects. Built in a

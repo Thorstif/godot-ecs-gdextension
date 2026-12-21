@@ -25,6 +25,14 @@ jobs:
           echo "GODOT=$PWD/Godot_v4.7.2-stable_linux.x86_64" >> "$GITHUB_ENV"
       - name: Desktop integration and core tests
         run: bash test.sh
+      # The same with the example project kernel compiled in: a clean import, the
+      # manifest check, the kernel's parity test and the whole suite again.
+      - name: Project kernel build
+        env:
+          SIM_ECS_SYSTEMS: examples/project_kernel
+        run: |
+          rm -rf demo/.godot
+          bash test.sh
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -32,6 +40,13 @@ jobs:
           path: |
             demo/
             build/*.log
+      # The Linux binary and manifest without project kernels, as vendored into games.
+      - name: Plain Linux build for vendoring
+        run: bash build.sh linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-plain
+          path: demo/addons/sim_ecs/
       - name: Cross-compile Windows x64
         run: |
           sudo apt-get update -qq
@@ -52,6 +67,8 @@ jobs:
           mkdir -p "$dest"
           unzip -jq templates.zip 'templates/web*.zip' -d "$dest"
       - name: Export stock single-threaded extension preset
+        env:
+          SIM_ECS_SYSTEMS: examples/project_kernel
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           bash web.sh
@@ -59,11 +76,22 @@ jobs:
         with:
           name: web
           path: build/web/
-      - name: Chromium smoke test
+      - name: Chromium smoke test (requires the project kernel to run in the page)
+        env:
+          SIM_ECS_SYSTEMS: examples/project_kernel
         run: |
           python3 -m pip install playwright
           python3 -m playwright install --with-deps chromium
           python3 tests/browser.py
+      # The web side module and manifest without project kernels, as vendored into games.
+      - name: Plain web build for vendoring
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          bash build.sh web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-plain
+          path: demo/addons/sim_ecs/
   windows:
     runs-on: windows-latest
     defaults:
@@ -89,6 +117,10 @@ jobs:
           "GODOT=$($exe.FullName)" >> $env:GITHUB_ENV
       - name: MSVC build, native and Godot tests
         run: ./test-windows.ps1 -TimeoutSeconds 300
+      - name: MSVC build with the example project kernel
+        run: |
+          Remove-Item -Recurse -Force demo/.godot
+          ./test-windows.ps1 -TimeoutSeconds 300 -Systems examples/project_kernel
       - uses: actions/upload-artifact@v4
         if: always()
         with:

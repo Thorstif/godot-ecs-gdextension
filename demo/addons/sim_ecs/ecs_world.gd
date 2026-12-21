@@ -7,15 +7,33 @@ enum Op { DEFINE, SPAWN, ERASE, MASK, CHANGE, COUNT, READ, WRITE, PUT, RETIRED_9
 	KERNEL_PROBLEM, SPAWN_MANY, PUT_MANY, ERASE_MANY, FIRST_DEAD, TRANSFORMS_EX, KERNEL_GRIDS, GRID_DEFINE,
 	GRID_BUILD, GRID_QUERY, GRID_TAKE, RESOURCE_DEFINE, RESOURCE_GET, RESOURCE_SET, KERNEL_RESOURCES, KERNEL_RESOURCE,
 	VISIBLE, COMMAND_SLOTS, COMMAND_SLOT, PREFAB_DEFINE, PREFAB_VALUE, CHANNEL_DEFINE, SLOT_BIND, COMMANDS_APPLY,
-	COMMANDS_DISCARD, EVENT_ROWS, EVENT_COLUMN, COMMAND_LIMIT, COMMANDS_CHECK }
+	COMMANDS_DISCARD, EVENT_ROWS, EVENT_COLUMN, COMMAND_LIMIT, COMMANDS_CHECK, PROFILE_MODE, PROFILE_CALL,
+	PROFILE_GRID, TRANSFORMS_ROLL, GATHER, GATHER_VALID, KERNEL_RUN_LOOKUP, KERNEL_LOOKUPS, KERNEL_LOOKUP,
+	KERNEL_RECORDS }
 enum { SPAWN_SLOT = 1, EVENT_SLOT, TAG_SLOT, FIELD_SLOT }
+## Profiling modes for set_profiling(): off, counters only, counters and times.
+enum { PROFILE_OFF, PROFILE_COUNTERS, PROFILE_TIMED }
+## Target choice for add_impacts(): the nearest center across all classes, or
+## the target the projectile is deepest inside relative to its class's radius.
+enum { IMPACT_NEAREST, IMPACT_DEEPEST }
 const NEARBY_OPTIONS := ["limit", "key", "other_key"]
 # Built-in grid kernels and the position kind their grid must index.
 const GRID_KERNELS := {"separate_vec2": VEC2_F32, "separate_vec3": VEC3_F32, "hit_vec2": VEC2_F32,
 	"hit_vec3": VEC3_F32}
+# Kernel name prefixes whose grids must be keyed by a team term, and that term's index.
+const TEAM_TERM := {"hit_": 2, "impact": 2, "sweep": 3}
 const MAX_BOUND_SLOTS := 65535
-const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "alpha", "cull", "cull_margin"]
+const TRANSFORM_OPTIONS := ["previous", "facing", "scale", "roll", "alpha", "cull", "cull_margin"]
 const SUFFIX := {F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
+const GATHER_SUFFIX := {I32: "i32", I64: "i64", F32: "f32", VEC2_F32: "vec2", VEC3_F32: "vec3"}
+## Per-system counters in a profile() snapshot, in this order.
+const PROFILE_FIELDS := ["ran", "rows", "callbacks", "id_bytes", "gather_bytes", "staged_bytes", "records",
+	"queries", "elapsed_us", "native_us", "gather_us", "callback_us", "scatter_us", "query_us"]
+enum { P_RAN, P_ROWS, P_CALLBACKS, P_ID_BYTES, P_GATHER_BYTES, P_STAGED_BYTES, P_RECORDS, P_QUERIES,
+	P_ELAPSED, P_NATIVE, P_GATHER_US, P_CALLBACK_US, P_SCATTER_US, P_QUERY_US, P_COUNT }
+## Per-grid counters in a profile() snapshot, in the order the extension reports them.
+const GRID_PROFILE_FIELDS := ["builds", "built", "queries", "script_queries", "linear", "examined", "matches",
+	"eligible", "returned", "build_us"]
 const WIDTH := [0, 4, 8, 4, 8, 12]
 const PACKED := [TYPE_NIL, TYPE_PACKED_INT32_ARRAY, TYPE_PACKED_INT64_ARRAY, TYPE_PACKED_FLOAT32_ARRAY,
 	TYPE_PACKED_VECTOR2_ARRAY, TYPE_PACKED_VECTOR3_ARRAY]
@@ -49,6 +67,12 @@ var _outbox := []
 var _resolved := {}
 # Shared by all worlds so a ticket never resolves in a world that did not issue it.
 static var _next_ticket := -1
+var _profiling := PROFILE_OFF
+var _prof := PackedInt64Array() # This tick: P_COUNT counters per system slot.
+var _prof_grids := PackedInt64Array() # This tick: one row of GRID_PROFILE_FIELDS per grid.
+var _last := {} # The last completed tick's counters and totals, or empty.
+var _external_bytes := 0 # Payload read out between steps since the last completed step.
+var _ran := PackedByteArray() # Whether each system slot ran in the current or last tick.
 var _frozen := false
 var _busy := false
 var _fault := false
@@ -283,6 +307,10 @@ func populate(keys: Array, n: int) -> Error:
 ##   facing:   2D: F32 angle in radians or VEC2_F32 direction (0 faces +X).
 ##             3D: VEC3_F32 direction that the mesh's -Z axis turns toward.
 ##   scale:    F32 uniform scale.
+##   roll:     3D with facing only: F32 angle in radians that turns the mesh
+##             about its own Z axis after facing, the same basis as
+##             Basis.looking_at(facing) * Basis(Vector3.BACK, roll).
+##             Without it, buffers are exactly those of earlier versions.
 ##   cull:     keep only rows whose drawn position is inside: a Rect2 (2D), an
 ##             AABB (3D) or an Array of Planes with outward normals, such as
 ##             view_planes_2d() or view_planes_3d(). The result then holds only
@@ -385,7 +413,7 @@ func _transforms(key: StringName, required: Array, excluded: Array, options: Dic
 			_fail("Unknown transform option: %s" % name)
 			return null
 	var extra := []
-	for name in ["previous", "facing", "scale"]:
+	for name in ["previous", "facing", "scale", "roll"]:
 		if options.has(name):
 			extra.append(options[name])
 	if not _db or _unknown(required + excluded + [key] + extra) or _kinds[key] not in [VEC2_F32, VEC3_F32]:
@@ -409,11 +437,18 @@ func _transforms(key: StringName, required: Array, excluded: Array, options: Dic
 		if planes == null:
 			_fail("cull must be a %s or an Array of Planes" % ("Rect2" if flat else "AABB"))
 			return null
-	var result: Variant = _db.op(Op.TRANSFORMS_EX, m, ex, _fields[key], fields[0], fields[1], fields[2], float(alpha),
-		float(margin), planes, _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
+	var result: Variant
+	if options.has("roll"):
+		result = _db.op(Op.TRANSFORMS_ROLL, m, ex, _fields[key], fields[0], fields[1], fields[2],
+			_fields[options.roll], float(alpha), float(margin), planes, _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
+	else:
+		result = _db.op(Op.TRANSFORMS_EX, m, ex, _fields[key], fields[0], fields[1], fields[2], float(alpha),
+			float(margin), planes, _array(F32, lanes * _db.op(Op.COUNT, m, ex)))
 	if not result is PackedFloat32Array:
-		_fail("Invalid transform options: previous must match %s, facing and scale need suitable types, alpha 0 to 1" % key)
+		_fail("Invalid transform options: previous must match %s, facing and scale need suitable types, " % key
+			+ "roll needs 3D, facing and an F32 column, alpha 0 to 1")
 		return null
+	_external(result.size() * 4)
 	return result
 
 # id's mask as earlier commands in this log leave it, for ids not yet in shadow.
@@ -535,14 +570,40 @@ func entities(required: Array = [], excluded: Array = []) -> PackedInt64Array:
 	var ex := _mask(excluded)
 	if not _db or _unknown(required + excluded):
 		return PackedInt64Array()
-	return _read(m, ex, -1, I64)
+	var ids: PackedInt64Array = _read(m, ex, -1, I64)
+	_external(ids.size() * 8)
+	return ids
 
 func column(key: StringName, required: Array = [], excluded: Array = []) -> Variant:
 	var m := _mask(required + [key])
 	var ex := _mask(excluded)
 	if not _db or _unknown(required + excluded + [key]) or _kinds[key] == TAG:
 		return null
-	return _read(m, ex, _fields[key], _kinds[key])
+	var values: Variant = _read(m, ex, _fields[key], _kinds[key])
+	if values != null:
+		_external(values.size() * WIDTH[_kinds[key]])
+	return values
+
+# Counts payload read out between steps while profiling.
+func _external(bytes: int) -> void:
+	if not _busy and _profiling != PROFILE_OFF:
+		_external_bytes += bytes
+
+## Values of key for each entity token in refs, in the same order: a Dictionary
+## with "values" (the packed array type of key's kind) and "valid" (a
+## PackedInt32Array, 1 where the token is a live entity of this world with key,
+## else 0 with a zero value). Reads the world as it is now: during a step, as
+## earlier systems left it. Returns an empty Dictionary on error.
+func gather(refs: PackedInt64Array, key: StringName) -> Dictionary:
+	if not _db or not _fields.has(key) or _kinds[key] == TAG:
+		_fail("gather needs a known value column")
+		return {}
+	var values: Variant = _db.op(Op.GATHER, _fields[key], refs, _array(_kinds[key], refs.size()))
+	if typeof(values) != PACKED[_kinds[key]]:
+		_fail("Unexpected gather failure")
+		return {}
+	var valid: Variant = _db.op(Op.GATHER_VALID, _array(I32, refs.size()))
+	return {"values": values, "valid": valid}
 
 func set_column(key: StringName, data: Variant, required: Array = [], excluded: Array = []) -> Error:
 	var m := _mask(required + [key])
@@ -572,10 +633,13 @@ func native_systems() -> PackedStringArray:
 ## the system's writes for ordering purposes. See src/native.hpp.
 ## Kernels that query spatial grids take one grid label per declared grid, in
 ## order; the system then runs after those grids rebuild. Kernels with a Res
-## argument take one resource key per resource term, in order.
+## argument take one resource key per resource term, in order. Kernels with a
+## Lookup argument take one value column per lookup term, in order: columns of
+## other entities they read by token. A kernel cannot look up a column it writes.
 func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		required: Array = [], excluded: Array = [], after: Array = [],
-		params := PackedFloat32Array(), grids: Array = [], resources: Array = [], commands: Array = []) -> Error:
+		params := PackedFloat32Array(), grids: Array = [], resources: Array = [], commands: Array = [],
+		lookups: Array = []) -> Error:
 	if not _db or _frozen:
 		return _fail("Invalid system definition")
 	var id: int = _db.op(Op.KERNEL_FIND, String(kernel))
@@ -600,12 +664,17 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		if not _grids.has(grids[j]):
 			return _fail("Unknown grid: %s" % grids[j])
 		var want: int = GRID_KERNELS.get(String(kernel), -1)
+		if String(kernel).begins_with("impact") or String(kernel).begins_with("sweep"):
+			want = VEC2_F32 if String(kernel).ends_with("_vec2") else VEC3_F32
 		if want >= 0 and _kinds[_systems[grids[j]].cols[0]] != want:
 			return _fail("%s needs a grid over a %s column" % [kernel, SUFFIX[want]])
 		# Hit kernels tell teams apart by the grid key, so it must be their team column.
 		var grid_cols: Array = _systems[grids[j]].cols
-		if String(kernel).begins_with("hit_") and (grid_cols.size() != 2 or grid_cols[1] != columns[2]):
-			return _fail("%s needs a grid keyed by %s" % [kernel, columns[2]])
+		for prefix in TEAM_TERM:
+			var team_term: int = TEAM_TERM[prefix]
+			if String(kernel).begins_with(prefix) and team_term < columns.size() \
+					and (grid_cols.size() != 2 or grid_cols[1] != columns[team_term]):
+				return _fail("%s needs a grid keyed by %s" % [kernel, columns[team_term]])
 		grid_code |= _grids[grids[j]] << (8 * j)
 		if grids[j] not in order:
 			order.append(grids[j])
@@ -632,6 +701,18 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 		else:
 			reads.append(key)
 		code |= _fields[key] << (6 * j)
+	var terms_l: int = _db.op(Op.KERNEL_LOOKUPS, id)
+	if lookups.size() != terms_l:
+		return _fail("%s expects %d lookup columns, got %d" % [kernel, terms_l, lookups.size()])
+	var lookup_code := terms_l << 48
+	for j in terms_l:
+		var want: int = _db.op(Op.KERNEL_LOOKUP, id, j)
+		var key = lookups[j]
+		if _kinds.get(key, -1) != want:
+			return _fail("%s lookup %d needs a %s column" % [kernel, j, GATHER_SUFFIX.get(want, str(want))])
+		if key in writes:
+			return _fail("%s cannot look up %s, which it writes; look up a copy such as a previous value" % [kernel, key])
+		lookup_code |= _fields[key] << (6 * j)
 	# Command slots are the only native state a system allocates, so bind them last.
 	if not _can_register(label, reads, writes, required, excluded):
 		return ERR_INVALID_DATA
@@ -641,7 +722,8 @@ func add_native_system(label: StringName, kernel: StringName, columns: Array,
 	var status := _register(label, reads, writes, Callable(), required, excluded, order, true)
 	if status == OK:
 		_systems[label].merge({"kernel": id, "fields": code, "grids": grid_code, "resources": resource_code,
-			"commands": command_code, "params": params.duplicate()})
+			"commands": command_code, "params": params.duplicate(), "lookups": lookup_code if terms_l else -1,
+			"grid_labels": grids.duplicate(), "records": _db.op(Op.KERNEL_RECORDS, id) == 1})
 	return status
 
 # Binds one entry of commands per command slot the kernel declares, in order:
@@ -770,6 +852,7 @@ func events(key: StringName) -> Dictionary:
 	var result := {}
 	for j in channel[1].size():
 		result[channel[1][j]] = _db.op(Op.EVENT_COLUMN, channel[0], j, _array(channel[2][j], rows))
+		_external(rows * WIDTH[channel[2][j]])
 	return result
 
 ## Number of rows the channel holds from the last completed step.
@@ -859,12 +942,112 @@ func add_hits(label: StringName, pos: StringName, damage: StringName, team: Stri
 	return add_native_system(label, "hit_" + SUFFIX[_kinds[pos]], [pos, damage, team], required, excluded,
 		after, PackedFloat32Array([radius]), [grid], [], [health, event])
 
-## Destroys each entity whose F32 health is at or below zero at the end of the
-## step, emitting its position on the event channel.
-func add_deaths(label: StringName, health: StringName, pos: StringName, event: StringName,
+## One resolver for a projectile family over 1 to 4 target classes. Each
+## projectile hits at most one target in all of them together, so a shot near
+## two classes no longer damages both. targets lists [grid, health, radius] per
+## class: a grid over pos's kind keyed by team, the F32 column that class loses
+## damage from, and its hit radius. policy picks the winner: IMPACT_NEAREST, the
+## lowest center distance (as add_hits does within one class), or
+## IMPACT_DEEPEST, the lowest distance relative to that class's radius. Ties go
+## to the lower entity token, then the earlier class. The projectile emits its
+## position on event (one field of pos's kind) and is destroyed at the end of
+## the step. Separate shots at one target add up.
+func add_impacts(label: StringName, pos: StringName, damage: StringName, team: StringName, targets: Array,
+		event: StringName, required: Array = [], excluded: Array = [], after: Array = [],
+		policy: int = IMPACT_NEAREST) -> Error:
+	if policy != IMPACT_NEAREST and policy != IMPACT_DEEPEST:
+		return _fail("Impact policy must be IMPACT_NEAREST or IMPACT_DEEPEST")
+	var params := PackedFloat32Array([float(policy)])
+	var bound := _target_classes(pos, team, targets, event, params)
+	if bound.is_empty():
+		return ERR_INVALID_DATA
+	return add_native_system(label, "impact%d_%s" % [targets.size(), SUFFIX[_kinds[pos]]], [pos, damage, team],
+		required, excluded, after, params, bound[0], [], bound[1])
+
+## Continuous version of add_impacts: over each step a projectile moves
+## pos + velocity * t and each target its own velocity (from the same column;
+## a target without it counts as at rest), and the projectile hits the target
+## it reaches first, even if it would pass through it between steps. Starting
+## inside counts as time 0; ties go to the lower token, then the earlier class.
+## The event reports the contact position. Grids must be rebuilt before
+## movement, and max_target_speed must bound every target's speed. Changes hit
+## rates compared with add_impacts, by design.
+func add_sweeps(label: StringName, pos: StringName, velocity: StringName, damage: StringName, team: StringName,
+		targets: Array, event: StringName, max_target_speed: float, required: Array = [], excluded: Array = [],
+		after: Array = []) -> Error:
+	if _kinds.get(velocity, -1) != _kinds.get(pos, -2):
+		return _fail("Sweeps need a velocity column of the position's kind")
+	if not is_finite(max_target_speed) or max_target_speed < 0:
+		return _fail("max_target_speed must be finite and not negative")
+	var params := PackedFloat32Array([max_target_speed])
+	var bound := _target_classes(pos, team, targets, event, params)
+	if bound.is_empty():
+		return ERR_INVALID_DATA
+	return add_native_system(label, "sweep%d_%s" % [targets.size(), SUFFIX[_kinds[pos]]],
+		[pos, velocity, damage, team], required, excluded, after, params, bound[0], [], bound[1], [velocity])
+
+# Validates [grid, health, radius] per target class and appends the radii to
+# params. Returns [grid labels, command bindings], or [] after _fail.
+func _target_classes(pos: StringName, team: StringName, targets: Array, event: StringName,
+		params: PackedFloat32Array) -> Array:
+	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32] or _kinds.get(team, -1) != I32:
+		_fail("Impacts need a VEC2_F32 or VEC3_F32 position and an I32 team")
+		return []
+	if targets.is_empty() or targets.size() > 4:
+		_fail("Impacts take 1 to 4 target classes")
+		return []
+	var grids := []
+	var commands := []
+	for target in targets:
+		if not target is Array or target.size() != 3:
+			_fail("Each target class is [grid, health, radius]")
+			return []
+		var grid = target[0]
+		var radius = target[2]
+		var info: Dictionary = _systems.get(grid, {})
+		if not info.has("grid") or info.cols.size() != 2 or info.cols[1] != team or _kinds[info.cols[0]] != _kinds[pos]:
+			_fail("Target grid %s must index %s positions keyed by %s" % [grid, SUFFIX[_kinds[pos]], team])
+			return []
+		if _kinds.get(target[1], -1) != F32:
+			_fail("Target health %s must be an F32 column" % target[1])
+			return []
+		if not (radius is float or radius is int) or not is_finite(radius) or radius <= 0:
+			_fail("Target radius for %s must be finite and positive" % grid)
+			return []
+		grids.append(grid)
+		commands.append(target[1])
+		params.append(float(radius))
+	if not _channels.has(event) or _channels[event][2] != [_kinds[pos]]:
+		_fail("Impact event %s needs exactly one %s field" % [event, SUFFIX[_kinds[pos]]])
+		return []
+	commands.append(event)
+	return [grids, commands]
+
+## Copies source (any value column) of the entity each row's I64 ref names into
+## out, of the same kind, and sets the I32 valid column to 1, or to 0 with a
+## zero value when the token is stale or the entity lacks source. Reads source
+## as earlier systems in this step left it, so it cannot write source itself.
+func add_gather(label: StringName, ref: StringName, source: StringName, out: StringName, valid: StringName,
 		required: Array = [], excluded: Array = [], after: Array = []) -> Error:
+	if _kinds.get(ref, -1) != I64 or _kinds.get(valid, -1) != I32 or not GATHER_SUFFIX.has(_kinds.get(source, -1)) \
+			or _kinds.get(out, -1) != _kinds.get(source, -1) or out == source:
+		return _fail("Gather needs an I64 reference, an output column of the source's kind and an I32 validity column")
+	return add_native_system(label, "gather_" + GATHER_SUFFIX[_kinds[source]], [ref, out, valid], required,
+		excluded, after, PackedFloat32Array(), [], [], [], [source])
+
+## Destroys each entity whose F32 health is at or below zero at the end of the
+## step, emitting its position on the event channel. With velocity, the event
+## channel has three fields instead, an I64 token, the position and the
+## velocity, all captured before destruction: the token is stale once read.
+func add_deaths(label: StringName, health: StringName, pos: StringName, event: StringName,
+		required: Array = [], excluded: Array = [], after: Array = [], velocity: StringName = &"") -> Error:
 	if _kinds.get(pos, -1) not in [VEC2_F32, VEC3_F32]:
 		return _fail("Deaths require a VEC2_F32 or VEC3_F32 position")
+	if not velocity.is_empty():
+		if _kinds.get(velocity, -1) != _kinds[pos]:
+			return _fail("Death velocity must match the position's kind")
+		return add_native_system(label, "die_full_" + SUFFIX[_kinds[pos]], [health, pos, velocity], required,
+			excluded, after, PackedFloat32Array(), [], [], [event])
 	return add_native_system(label, "die_" + SUFFIX[_kinds[pos]], [health, pos], required, excluded, after,
 		PackedFloat32Array(), [], [], [event])
 
@@ -975,8 +1158,119 @@ func _register(label: StringName, reads: Array, writes: Array, callback: Callabl
 	var m := _mask(columns + required)
 	var ex := _mask(excluded)
 	_systems[label] = {"label": label, "cols": columns, "writes": writes.duplicate(),
-		"callback": callback, "mask": m, "ex": ex, "after": after.duplicate(), "native": native}
+		"callback": callback, "mask": m, "ex": ex, "after": after.duplicate(), "native": native,
+		"period": 1, "phase": 0, "accumulate": true, "enabled": true, "elapsed": 0.0, "slot": -1}
 	return OK
+
+## Runs a system only on ticks where tick % period == phase (tick counts
+## completed steps from 0), before freeze. The dependency order stays the same;
+## a skipped system gathers nothing and leaves the columns it writes as they
+## were. With accumulate, it receives the simulation time elapsed since it last
+## ran (or since freeze or being enabled again), summed over the skipped steps,
+## including slower or faster ones; without, only the current step's delta.
+## Grids and native systems that record commands or events (spawns, destroys,
+## field changes, hits, deaths) always run every step. Spread a heavy rule over
+## ticks with several systems on fixed cohort tags and phases 0 to period - 1,
+## rather than retagging entities every step.
+func schedule(label: StringName, period: int, phase: int = 0, accumulate: bool = true) -> Error:
+	if _frozen or not _systems.has(label):
+		return _fail("Schedule a known system before freeze")
+	var sys: Dictionary = _systems[label]
+	if period < 1 or phase < 0 or phase >= period:
+		return _fail("Schedule needs period >= 1 and 0 <= phase < period")
+	if period > 1 and (sys.has("grid") or sys.get("records", false)):
+		return _fail("%s rebuilds a grid or records commands, so it runs every step" % label)
+	sys.period = period
+	sys.phase = phase
+	sys.accumulate = accumulate
+	return OK
+
+## Turns a system on or off between steps, before or after freeze. A disabled
+## system is skipped like an unscheduled tick; enabling it again starts a fresh
+## interval, without catching up. A grid that an enabled native system queries
+## cannot be disabled, nor such a system enabled while its grid is off.
+## Script systems that call nearby() on a disabled grid see its last rebuild.
+func set_enabled(label: StringName, enabled: bool) -> Error:
+	if not _db or _busy or not _systems.has(label):
+		return _fail("set_enabled needs a known system, outside a step")
+	var sys: Dictionary = _systems[label]
+	if sys.enabled == enabled:
+		return OK
+	if sys.has("grid") and not enabled:
+		for other in _systems.values():
+			if other.enabled and label in other.get("grid_labels", []):
+				return _fail("Grid %s is queried by enabled system %s" % [label, other.label])
+	if enabled:
+		for grid in sys.get("grid_labels", []):
+			if not _systems[grid].enabled:
+				return _fail("%s queries disabled grid %s" % [label, grid])
+	sys.enabled = enabled
+	sys.elapsed = 0.0
+	return OK
+
+func is_enabled(label: StringName) -> bool:
+	return _systems.has(label) and _systems[label].enabled
+
+## Whether the system ran in the step in progress (so far) or, between steps,
+## in the last completed one. Useful for a consumer of a scheduled producer.
+func ran(label: StringName) -> bool:
+	if not _systems.has(label) or _systems[label].slot < 0:
+		return false
+	return _ran[_systems[label].slot] == 1
+
+## Profiling between steps: PROFILE_OFF, PROFILE_COUNTERS (rows, bytes, queries,
+## commands) or PROFILE_TIMED (also microseconds). It never changes results.
+func set_profiling(mode: int) -> Error:
+	if not _db or _busy or mode < PROFILE_OFF or mode > PROFILE_TIMED:
+		return _fail("Profiling mode must be PROFILE_OFF, PROFILE_COUNTERS or PROFILE_TIMED, outside a step")
+	if not _db.op(Op.PROFILE_MODE, mode):
+		return _fail("Unexpected profiling failure")
+	if mode == PROFILE_OFF:
+		_external_bytes = 0
+	_profiling = mode
+	return OK
+
+func profiling() -> int:
+	return _profiling
+
+## Counters of the last step that completed while profiling was on, or an empty
+## Dictionary. A failed step never replaces it. Keys:
+##   tick, mode, step_us, commit_us (script and native command replay),
+##   script_commands, native_records (commands and event rows applied),
+##   external_bytes (payload read by column, entities, transforms, draw and
+##   events between the previous step and this one, allocation overhead excluded),
+##   systems: one Dictionary per system in run order with label, kind ("grid",
+##     "native" or "script") and PROFILE_FIELDS. elapsed_us is measured around
+##     the whole system; native_us is the time inside the extension for native
+##     kernels and grid rebuilds; script systems split elapsed_us into gather_us,
+##     callback_us and scatter_us. query_us and queries count nearby() calls the
+##     callbacks made: that time is already inside callback_us, never added twice.
+##     Times are 0 in PROFILE_COUNTERS mode.
+##   grids: label -> GRID_PROFILE_FIELDS. queries includes native kernel queries
+##     and script_queries; eligible and returned count script results after key
+##     and liveness filtering and after limit; a retry at a wider radius counts
+##     as another query.
+func profile() -> Dictionary:
+	if _last.is_empty():
+		return {}
+	var counters: PackedInt64Array = _last.systems
+	var systems := []
+	for sys in _order:
+		var entry := {"label": sys.label,
+			"kind": "grid" if sys.has("grid") else ("native" if sys.native else "script")}
+		for f in P_COUNT:
+			entry[PROFILE_FIELDS[f]] = counters[sys.slot * P_COUNT + f]
+		entry.ran = entry.ran == 1
+		systems.append(entry)
+	var grids := {}
+	for label in _grids:
+		var row := {}
+		for f in GRID_PROFILE_FIELDS.size():
+			row[GRID_PROFILE_FIELDS[f]] = _last.grids[_grids[label] * GRID_PROFILE_FIELDS.size() + f]
+		grids[label] = row
+	return {"tick": _last.tick, "mode": _last.mode, "step_us": _last.step_us, "commit_us": _last.commit_us,
+		"script_commands": _last.script_commands, "native_records": _last.native_records,
+		"external_bytes": _last.external_bytes, "systems": systems, "grids": grids}
 
 func freeze() -> Error:
 	if not _db or _busy or _fault:
@@ -995,6 +1289,13 @@ func freeze() -> Error:
 				break
 		if previous == done.size():
 			return _fail("Dependency cycle or unknown predecessor")
+	# Fixed profiling and ran() slots, in run order.
+	for i in _order.size():
+		_order[i].slot = i
+	_ran.resize(_order.size())
+	_ran.fill(0)
+	_prof.resize(_order.size() * P_COUNT)
+	_prof_grids.resize(_grids.size() * GRID_PROFILE_FIELDS.size())
 	_db.op(Op.COMMAND_LIMIT, maxi(native_command_limit, 1))
 	_frozen = true
 	return OK
@@ -1026,6 +1327,8 @@ func _script(sys: Dictionary, dt: float) -> Error:
 		bytes += WIDTH[_kinds[key]]
 	if n * bytes > scratch_limit:
 		return _fail("System scratch limit exceeded")
+	var timed := _profiling == PROFILE_TIMED
+	var t0 := Time.get_ticks_usec() if timed else 0
 	var ids: PackedInt64Array = _read(sys.mask, sys.ex, -1, I64)
 	var columns := {}
 	var staged := {}
@@ -1034,6 +1337,16 @@ func _script(sys: Dictionary, dt: float) -> Error:
 	for key in sys.writes:
 		staged[key] = _array(_kinds[key], 0)
 		staged_bytes += n * WIDTH[_kinds[key]]
+	var base: int = sys.slot * P_COUNT
+	var before := callbacks
+	if _profiling != PROFILE_OFF:
+		_prof[base + P_ROWS] = n
+		_prof[base + P_ID_BYTES] = n * 8
+		for key in sys.cols:
+			_prof[base + P_GATHER_BYTES] += n * WIDTH[_kinds[key]]
+		for key in sys.writes:
+			_prof[base + P_STAGED_BYTES] += n * WIDTH[_kinds[key]]
+	var t1 := Time.get_ticks_usec() if timed else 0
 	var stride := batch_size
 	for start in range(0, n, stride):
 		var stop := mini(start + stride, n)
@@ -1046,6 +1359,7 @@ func _script(sys: Dictionary, dt: float) -> Error:
 		var reason := batch._finish()
 		if _fault or not reason.is_empty() or not status is int or status != OK:
 			return _fail("Rows %d..%d: %s" % [start,stop,_error if _fault else (reason if reason else "Callback failed")])
+	var t2 := Time.get_ticks_usec() if timed else 0
 	# Check every column before writing any, so a failure leaves the world untouched.
 	for key in sys.writes:
 		if staged[key].size() != n:
@@ -1053,7 +1367,26 @@ func _script(sys: Dictionary, dt: float) -> Error:
 	for key in sys.writes:
 		if not _db.op(Op.WRITE, sys.mask, sys.ex, _fields[key], staged[key]):
 			return _fail("Unexpected scatter failure")
+	if _profiling != PROFILE_OFF:
+		_prof[base + P_CALLBACKS] = callbacks - before
+		if timed:
+			_prof[base + P_GATHER_US] = t1 - t0
+			_prof[base + P_CALLBACK_US] = t2 - t1
+			_prof[base + P_SCATTER_US] = Time.get_ticks_usec() - t2
 	return OK
+
+# Whether sys runs in the step in progress, and the delta it receives.
+func _due(sys: Dictionary, dt: float) -> Variant:
+	if not sys.enabled:
+		return null
+	if sys.period == 1:
+		return dt
+	sys.elapsed += dt
+	if tick % sys.period != sys.phase:
+		return null
+	var given: float = sys.elapsed if sys.accumulate else dt
+	sys.elapsed = 0.0
+	return given
 
 func step(dt: float) -> Error:
 	if not _db or not _frozen or _busy or _fault or not is_finite(dt) or dt < 0 or batch_size < 1:
@@ -1064,19 +1397,61 @@ func step(dt: float) -> Error:
 	_ranges.clear()
 	callbacks = 0
 	staged_bytes = 0
+	var counting := _profiling != PROFILE_OFF
+	var timed := _profiling == PROFILE_TIMED
+	var t_step := Time.get_ticks_usec() if timed else 0
+	var native_records := 0
+	if counting:
+		_prof.fill(0)
+		# Drop anything counted between steps, such as queries from _process.
+		_db.op(Op.PROFILE_CALL, _array(I64, 5))
+		for g in _grids.size():
+			_db.op(Op.PROFILE_GRID, g, _array(I64, GRID_PROFILE_FIELDS.size()))
+	_ran.fill(0)
 	for sys in _order:
+		var given: Variant = _due(sys, dt)
+		if given == null:
+			continue
+		_ran[sys.slot] = 1
+		var t0 := Time.get_ticks_usec() if timed else 0
 		if sys.has("grid"):
-			if _db.op(Op.GRID_BUILD, sys.grid) < 0:
+			var built: int = _db.op(Op.GRID_BUILD, sys.grid)
+			if built < 0:
 				_fail("Grid rebuild failed")
+			elif counting:
+				_prof[sys.slot * P_COUNT + P_ROWS] = built
 		elif sys.native:
-			if not _db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, sys.resources,
-					sys.commands, dt, sys.params):
+			var ok: bool
+			if sys.lookups < 0:
+				ok = bool(_db.op(Op.KERNEL_RUN, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, sys.resources,
+					sys.commands, given, sys.params))
+			else:
+				ok = bool(_db.op(Op.KERNEL_RUN_LOOKUP, sys.kernel, sys.mask, sys.ex, sys.fields, sys.grids, sys.resources,
+					sys.commands, sys.lookups, given, sys.params))
+			if not ok:
 				_fail("Native kernel rejected its binding")
 		else:
-			_script(sys, dt)
+			_script(sys, given)
+		if counting:
+			var base: int = sys.slot * P_COUNT
+			_prof[base + P_RAN] = 1
+			if timed:
+				_prof[base + P_ELAPSED] = Time.get_ticks_usec() - t0
+			if not sys.has("grid"):
+				var call: PackedInt64Array = _db.op(Op.PROFILE_CALL, _array(I64, 5))
+				if sys.native:
+					_prof[base + P_ROWS] = call[0]
+					_prof[base + P_NATIVE] = call[1] / 1000
+					_prof[base + P_RECORDS] = call[2]
+					native_records += call[2]
+				else:
+					_prof[base + P_QUERIES] = call[3]
+					_prof[base + P_QUERY_US] = call[4] / 1000
 		if _fault:
 			_error = String(sys.label) + ": " + _error
 			break
+	var t_commit := Time.get_ticks_usec() if timed else 0
+	var script_commands := _queued
 	if not _fault:
 		_commit(true)
 	# Native commands apply after the script log, in the order kernels recorded them.
@@ -1089,9 +1464,29 @@ func step(dt: float) -> Error:
 	if not _fault:
 		tick += 1
 		_events = _outbox
+		if counting:
+			_publish_profile(tick - 1, Time.get_ticks_usec() - t_step if timed else 0,
+				Time.get_ticks_usec() - t_commit if timed else 0, script_commands, native_records)
 	_outbox = []
 	_clear_pending()
 	_busy = false
 	if _closing:
 		close()
 	return ERR_INVALID_DATA if _fault else OK
+
+# Keeps this step's counters as the snapshot profile() reports.
+func _publish_profile(completed: int, step_us: int, commit_us: int, script_commands: int, native_records: int) -> void:
+	var fields := GRID_PROFILE_FIELDS.size()
+	for g in _grids.size():
+		var row: PackedInt64Array = _db.op(Op.PROFILE_GRID, g, _array(I64, fields))
+		row[fields - 1] /= 1000 # build ns -> us
+		for f in fields:
+			_prof_grids[g * fields + f] = row[f]
+	for label in _grids:
+		var sys: Dictionary = _systems[label]
+		if _ran[sys.slot] == 1:
+			_prof[sys.slot * P_COUNT + P_NATIVE] = _prof_grids[_grids[label] * fields + fields - 1]
+	_last = {"tick": completed, "mode": _profiling, "step_us": step_us, "commit_us": commit_us,
+		"script_commands": script_commands, "native_records": native_records, "external_bytes": _external_bytes,
+		"systems": _prof.duplicate(), "grids": _prof_grids.duplicate()}
+	_external_bytes = 0

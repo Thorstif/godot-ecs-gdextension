@@ -51,8 +51,22 @@
 //             }
 //     }
 //
+// A Lookup<...> argument reads value columns of other entities by token, for
+// example a target's position from an I64 reference column. Reads see the
+// world as earlier systems in this step left it; a kernel cannot look up a
+// column it writes (keep a previous-value column for that):
+//
+//     [](sim::Rows<sim::Write<sim::Vec2>, sim::Read<int64_t>> rows, float, sim::Params,
+//        sim::Lookup<sim::Read<sim::Vec2>> other) {
+//         auto aim = rows.col<0>();
+//         auto target = rows.col<1>();
+//         for (size_t i = 0; i < rows.size(); ++i)
+//             if (!other.get<0>(target[i], aim[i])) aim[i] = sim::Vec2{0, 0};
+//     }
+//
 // Accepted signatures: (Rows, float, Params), then optionally Grids, then
-// optionally Res<...>, then optionally Commands<...>, in that order.
+// optionally Res<...>, then optionally Lookup<...>, then optionally
+// Commands<...>, in that order.
 #include "world.hpp"
 #include "grid.hpp"
 #include "commands.hpp"
@@ -170,6 +184,34 @@ public:
         int i = 0;
         ((out[i++] = Term{kind_of<typename Terms::type>::value, Terms::write}), ...);
     }
+};
+
+// Read-only access to value columns of any live entity, bound like Rows terms
+// (Read<T> only). get<I>(id, out) copies the I-th bound column of id into out
+// and returns true; false, leaving out unchanged, if id is stale, of another
+// world or lacks the column. Valid only during the call.
+template<class... Terms>
+class Lookup {
+    static_assert(sizeof...(Terms) >= 1 && sizeof...(Terms) <= MAX_TERMS, "1 to 8 lookup terms");
+    static_assert((valid_term<Terms>() && ...), "Lookup terms must be Read<T> of int32_t, int64_t, float, Vec2 or Vec3");
+    static_assert((!Terms::write && ...), "Lookup terms are read-only");
+    const World *world_;
+    const int *fields_;
+public:
+    static constexpr int count = int(sizeof...(Terms));
+    Lookup(const World *world, const int *fields) : world_(world), fields_(fields) {}
+    template<size_t I> bool get(Id id, typename std::tuple_element_t<I, std::tuple<Terms...>>::type &out) const {
+        return world_->get(id, fields_[I], &out);
+    }
+    static void describe(Term *out) {
+        int i = 0;
+        ((out[i++] = Term{kind_of<typename Terms::type>::value, false}), ...);
+    }
+};
+// What a Lookup argument is bound to for one call.
+struct LookupBinding {
+    const World *world = nullptr;
+    const int *fields = nullptr;
 };
 
 // Command slot types for Commands<...>. The script binds each slot in order.
@@ -322,12 +364,14 @@ struct Kernel {
     bool takes_grids = false;
     Term resources[MAX_TERMS]{};
     int resource_count = 0;
+    Term lookups[MAX_TERMS]{};
+    int lookup_count = 0;
     SlotDecl commands[MAX_COMMAND_SLOTS]{};
     int command_count = 0;
     bool takes_commands = false;
     ErasedFn fn = nullptr;
     void (*invoke)(ErasedFn, const Block &, const int *, float, Params, Grids, Bytes *const *,
-                   CommandState *, int) = nullptr;
+                   LookupBinding, CommandState *, int) = nullptr;
     bool enabled = true;
 };
 
@@ -406,21 +450,31 @@ public:
 };
 
 template<class F> struct kernel_traits : kernel_traits<decltype(&F::operator())> {};
-// Optional trailing arguments after Params: Grids, then Res<...>, then Commands<...>.
-template<bool G, class R, class C> struct extras_of {
-    static constexpr bool valid = true, grids = G;
-    using res = R;
-    using commands = C;
+// Optional trailing arguments after Params, each at most once and in this
+// order: Grids, Res<...>, Lookup<...>, Commands<...>. Stage is the position of
+// the last one accepted, so a later argument cannot come before an earlier one.
+struct bad_extras {
+    static constexpr bool valid = false, grids = false;
+    using res = void; using lookup = void; using commands = void;
 };
-template<class... Extra> struct extras { static constexpr bool valid = false, grids = false; using res = void; using commands = void; };
-template<> struct extras<> : extras_of<false, void, void> {};
-template<> struct extras<Grids> : extras_of<true, void, void> {};
-template<class... Us> struct extras<Res<Us...>> : extras_of<false, Res<Us...>, void> {};
-template<class... Us> struct extras<Grids, Res<Us...>> : extras_of<true, Res<Us...>, void> {};
-template<class... Cs> struct extras<Commands<Cs...>> : extras_of<false, void, Commands<Cs...>> {};
-template<class... Cs> struct extras<Grids, Commands<Cs...>> : extras_of<true, void, Commands<Cs...>> {};
-template<class... Us, class... Cs> struct extras<Res<Us...>, Commands<Cs...>> : extras_of<false, Res<Us...>, Commands<Cs...>> {};
-template<class... Us, class... Cs> struct extras<Grids, Res<Us...>, Commands<Cs...>> : extras_of<true, Res<Us...>, Commands<Cs...>> {};
+template<int Stage, bool G, class R, class L, class C, class... Extra> struct parse_extras : bad_extras {};
+template<int Stage, bool G, class R, class L, class C> struct parse_extras<Stage, G, R, L, C> {
+    static constexpr bool valid = true, grids = G;
+    using res = R; using lookup = L; using commands = C;
+};
+template<int Stage, bool G, class R, class L, class C, class... Rest>
+struct parse_extras<Stage, G, R, L, C, Grids, Rest...>
+    : std::conditional_t<(Stage < 1), parse_extras<1, true, R, L, C, Rest...>, bad_extras> {};
+template<int Stage, bool G, class R, class L, class C, class... Us, class... Rest>
+struct parse_extras<Stage, G, R, L, C, Res<Us...>, Rest...>
+    : std::conditional_t<(Stage < 2), parse_extras<2, G, Res<Us...>, L, C, Rest...>, bad_extras> {};
+template<int Stage, bool G, class R, class L, class C, class... Us, class... Rest>
+struct parse_extras<Stage, G, R, L, C, Lookup<Us...>, Rest...>
+    : std::conditional_t<(Stage < 3), parse_extras<3, G, R, Lookup<Us...>, C, Rest...>, bad_extras> {};
+template<int Stage, bool G, class R, class L, class C, class... Us, class... Rest>
+struct parse_extras<Stage, G, R, L, C, Commands<Us...>, Rest...>
+    : std::conditional_t<(Stage < 4), parse_extras<4, G, R, L, Commands<Us...>, Rest...>, bad_extras> {};
+template<class... Extra> using extras = parse_extras<0, false, void, void, void, Extra...>;
 template<class... Ts, class... Extra> struct kernel_traits<void (*)(Rows<Ts...>, float, Params, Extra...)> : extras<Extra...> {
     using rows = Rows<Ts...>;
     using pointer = void (*)(Rows<Ts...>, float, Params, Extra...);
@@ -437,8 +491,9 @@ struct Registrar {
         using R = typename Traits::rows;
         using P = typename Traits::pointer;
         using ResT = typename Traits::res;
+        using LookT = typename Traits::lookup;
         using CmdT = typename Traits::commands;
-        static_assert(Traits::valid, "Kernel arguments: Rows, float, Params, then optionally Grids, Res<...> and Commands<...>, in that order");
+        static_assert(Traits::valid, "Kernel arguments: Rows, float, Params, then optionally Grids, Res<...>, Lookup<...> and Commands<...>, in that order");
         P pointer = fn; // Captureless lambdas and plain functions only.
         Kernel k;
         k.name = name;
@@ -451,6 +506,10 @@ struct Registrar {
             ResT::describe(k.resources);
             k.resource_count = ResT::count;
         }
+        if constexpr (!std::is_void_v<LookT>) {
+            LookT::describe(k.lookups);
+            k.lookup_count = LookT::count;
+        }
         if constexpr (!std::is_void_v<CmdT>) {
             CmdT::describe(k.commands);
             k.command_count = CmdT::count;
@@ -458,20 +517,24 @@ struct Registrar {
         }
         k.fn = reinterpret_cast<ErasedFn>(pointer);
         k.invoke = [](ErasedFn f, const Block &b, const int *fields, float dt, Params p, Grids g, Bytes *const *res,
-                      CommandState *state, int base) {
+                      LookupBinding look, CommandState *state, int base) {
             auto call = reinterpret_cast<P>(f);
             // Each optional argument is passed only when the kernel takes it.
             auto with_commands = [&](auto &&...head) {
                 if constexpr (std::is_void_v<CmdT>) call(head...);
                 else call(head..., CmdT(state, base));
             };
+            auto with_lookup = [&](auto &&...head) {
+                if constexpr (std::is_void_v<LookT>) with_commands(head...);
+                else with_commands(head..., LookT(look.world, look.fields));
+            };
             auto with_res = [&](auto &&...head) {
-                if constexpr (std::is_void_v<ResT>) with_commands(head...);
-                else with_commands(head..., ResT(res));
+                if constexpr (std::is_void_v<ResT>) with_lookup(head...);
+                else with_lookup(head..., ResT(res));
             };
             if constexpr (Traits::grids) with_res(R(b, fields), dt, p, g);
             else with_res(R(b, fields), dt, p);
-            (void)g; (void)res; (void)state; (void)base;
+            (void)g; (void)res; (void)look; (void)state; (void)base;
         };
         id = Registry::get().add(k);
     }
@@ -510,11 +573,14 @@ inline int decode_grids(int64_t code, int *grids) {
 // Every bound grid must be configured over this world and built. resources
 // lists world resource indices, one per Res term, in order and distinct.
 // A kernel that takes Commands needs state and its slots bound at
-// state.slots[command_base ...], one per declared slot.
+// state.slots[command_base ...], one per declared slot. lookups lists one
+// value column per Lookup term, of its kind and none of them a column this
+// binding writes. rows, when given, receives the number of rows visited.
 inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask required,
                        Mask exclude, float dt, Params params, Grids grids = {},
                        const int *resources = nullptr, int resource_count = 0,
-                       CommandState *commands = nullptr, int command_base = 0, int command_count = 0) {
+                       CommandState *commands = nullptr, int command_base = 0, int command_count = 0,
+                       size_t *rows = nullptr, const int *lookups = nullptr, int lookup_count = 0) {
     const Kernel *k = Registry::get().at(id);
     if (!k || n != k->term_count || params.count != size_t(k->param_count) ||
         (params.count && !params.data) || grids.count != k->grid_count || (grids.count && !grids.items))
@@ -533,14 +599,23 @@ inline bool run_native(World &world, int64_t id, const int *fields, int n, Mask 
         const size_t s = size_t(command_base) + size_t(j);
         if (s >= commands->slots.size() || !slot_matches(world, *commands, commands->slots[s], k->commands[j])) return false;
     }
-    Mask columns = 0;
+    Mask columns = 0, written = 0;
     for (int j = 0; j < n; ++j) {
         if (world.kind(fields[j]) != k->terms[j].kind || (columns & bit(fields[j]))) return false;
         columns |= bit(fields[j]);
+        if (k->terms[j].write) written |= bit(fields[j]);
     }
+    if (lookup_count != k->lookup_count || (lookup_count && !lookups)) return false;
+    for (int j = 0; j < lookup_count; ++j)
+        if (world.kind(lookups[j]) != k->lookups[j].kind || (written & bit(lookups[j]))) return false;
     if (!world.valid(required | exclude) || ((required | columns) & exclude)) return false;
-    world.visit(required | columns, exclude, columns,
-                [&](const Block &b) { k->invoke(k->fn, b, fields, dt, params, grids, values, commands, command_base); });
+    const LookupBinding look{&world, lookups};
+    size_t visited = 0;
+    world.visit(required | columns, exclude, columns, [&](const Block &b) {
+        visited += b.count;
+        k->invoke(k->fn, b, fields, dt, params, grids, values, look, commands, command_base);
+    });
+    if (rows) *rows = visited;
     return true;
 }
 

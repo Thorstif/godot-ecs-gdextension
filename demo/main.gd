@@ -2,6 +2,7 @@ extends Node
 ## One native simulation system and one instance buffer per population.
 const World = preload("res://addons/sim_ecs/ecs_world.gd")
 const Parity = preload("res://parity.gd")
+const Seek = preload("res://project_kernel/seek.gd")
 const COUNTS := [1000, 10000, 50000]
 const PALETTE := [Color("63e3d0"),Color("89a2ff"),Color("ffb379")]
 var world
@@ -80,7 +81,9 @@ func _action(i: int) -> void:
 				isolation = str(JavaScriptBridge.eval("String(globalThis.crossOriginIsolated)"))
 			var target_file := "web-build.txt" if OS.has_feature("web") else "build.txt"
 			var info := FileAccess.get_file_as_string("res://addons/sim_ecs/" + target_file).strip_edges()
-			results.text = "%s    %s    coi=%s" % [parity,info,isolation]
+			# A build with the example project kernel says whether it matches its reference.
+			var project := Seek.parity()
+			results.text = "%s    %s    coi=%s%s" % [parity,info,isolation,"" if project == "none" else "    project kernel " + project]
 			print(results.text)
 	_labels()
 

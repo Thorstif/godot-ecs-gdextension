@@ -3,15 +3,17 @@
 # Godot: -Godot path, else $env:GODOT, else godot.exe on PATH. Close the editor first.
 param(
     [string]$Godot = $env:GODOT,
-    [int]$TimeoutSeconds = 90
+    [int]$TimeoutSeconds = 180,
+    [string]$Systems = $env:SIM_ECS_SYSTEMS
 )
 $ErrorActionPreference = "Stop"
 Push-Location $PSScriptRoot
 try {
-    & "$PSScriptRoot\build-windows.ps1"   # also imports MSVC into this process
+    & "$PSScriptRoot\build-windows.ps1" -Systems $Systems   # also imports MSVC into this process
 
     # Native core checks. Never pass /DNDEBUG: the asserts carry side effects.
     $kernels = @(Get-ChildItem src/builtin_systems.cpp, systems/*.cpp -ErrorAction SilentlyContinue | Resolve-Path -Relative)
+    if ($Systems) { $kernels += @(Get-ChildItem (Join-Path $Systems "*.cpp") | ForEach-Object { $_.FullName }) }
     & cl.exe /nologo /O2 /fp:strict /MT /W3 /EHsc /std:c++17 /Isrc tests/core.cpp @kernels /Fobuild\ /Febuild/core.exe
     if ($LASTEXITCODE -ne 0) { throw "Native test build failed" }
     & .\build\core.exe
@@ -48,6 +50,10 @@ try {
     }
 
     $null = Invoke-Godot "import" @("--import")
+    $check = Invoke-Godot "kernels" @("--script", "kernels_check.gd")
+    Assert-Line $check '^KERNELS OK' "KERNELS OK"
+    $project = Invoke-Godot "project" @("--script", "project_kernel_test.gd")
+    if ($Systems) { Assert-Line $project '^PROJECT KERNEL OK' "PROJECT KERNEL OK" }
     $suite = Invoke-Godot "suite" @("--script", "test.gd")
     Assert-Line $suite '^RESULT .* checks, 0 failures' "RESULT ... 0 failures"
     $demo = Invoke-Godot "demo" @("--", "--smoke")

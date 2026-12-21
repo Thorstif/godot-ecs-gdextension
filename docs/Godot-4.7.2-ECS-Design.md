@@ -424,6 +424,17 @@ Archive the artifact and run IDs, compiler manifest, browser and device versions
 - If phone rendering dominates, adjust visibility, material grouping and buffer capacity. More simulation threads will not reduce GPU overdraw.
 - If native simulation exceeds its budget, profile the algorithm and access pattern before adding workers. A future threaded backend must keep Godot callbacks on the main thread.
 
+### Additions after Revision 4
+
+The PDF is Revision 4. Later work, driven by a large-fleet showcase, is opt-in and leaves the tick above unchanged. [change-plan-results.md](change-plan-results.md) gives the semantics, compatibility checks and measurements for each item:
+
+- Per-system and per-grid profiling (counters or times), off by default, which never changes results.
+- Bounded nearest selection, plus impacts that land one hit per projectile across up to four target classes, swept contact for fast projectiles, and death events that carry the token, position and velocity.
+- Per-system period, phase and enable flags. Skipped systems keep their outputs, and the dependency order never changes.
+- Read-only lookups by entity token in kernels and scripts, with a defined read phase. Writable resources serve as per-step reductions; there are no grouped reductions yet.
+- Roll for 3D transforms.
+- Project kernel folders built into the library, with a per-target manifest of the registered kernels and a CI check.
+
 ### Primary references
 
 - Godot 4.7.2 · [C++ GDExtension](https://docs.godotengine.org/en/4.7/tutorials/scripting/cpp/gdextension_cpp_example.html) · [Packed arrays](https://docs.godotengine.org/en/4.7/tutorials/scripting/cpp/core_types.html) · [Web compilation](https://docs.godotengine.org/en/4.7/engine_details/development/compiling/compiling_for_web.html) · [Web export](https://docs.godotengine.org/en/4.7/tutorials/export/exporting_for_web.html) · [Array](https://docs.godotengine.org/en/4.7/classes/class_array.html) · [MultiMesh](https://docs.godotengine.org/en/4.7/classes/class_multimesh.html)

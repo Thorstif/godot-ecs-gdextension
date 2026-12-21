@@ -148,6 +148,11 @@ func test_all():
 	test_culling()
 	test_commands()
 	test_review_fixes()
+	test_profiling()
+	test_schedule()
+	test_roll()
+	test_gather()
+	test_impacts()
 
 func test_native_kernels():
 	w = World.new()
@@ -533,4 +538,266 @@ func test_review_fixes():
 	w.freeze()
 	w.populate(["x"], 1000)
 	check(w.step(0.1) == OK and kept.size() == 2 and kept[0]._staged.is_empty() and w.count(["x"]) == 1000,"expired batches release staged outputs")
+	w.close()
+
+# E1 fixture: one scripted query, one native consumer, one empty system and one
+# deferred spawn. Returns the world, stepped `steps` times with mode.
+func profiled_world(mode: int, steps: int, fail_at: int = -1) -> Variant:
+	var pw = World.new()
+	pw.define_value("p", World.VEC2_F32)
+	pw.define_value("v", World.VEC2_F32)
+	pw.define_value("team", World.I32)
+	pw.define_value("seen", World.I32)
+	pw.define_value("never", World.TAG)
+	pw.add_grid("g", "p", 2.0, [], [], [], "team")
+	pw.add_native_system("push", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([2.0, 1.0]), ["g"])
+	pw.add_batch_system("look", ["p"], ["seen"], func(batch, _dt):
+		var seen := PackedInt32Array()
+		var points: PackedVector2Array = batch.column("p")
+		for i in points.size():
+			seen.append(pw.nearby("g", points[i], 1.5, {"limit": 2, "other_key": 0}).size() if i == 0 else 0)
+		return batch.submit("seen", seen), [], [], ["push"])
+	pw.add_batch_system("empty", ["p"], [], func(_batch, _dt): return OK, ["never"], [], ["look"])
+	pw.add_batch_system("spawner", ["p"], [], func(batch, _dt):
+		if pw.tick == fail_at:
+			return FAILED
+		if batch.ids().size() > 0 and pw.tick % 2 == 0:
+			pw.spawn({"p": Vector2(9, 9), "v": Vector2.ZERO, "team": 1, "seen": 0})
+		return OK, [], [], ["empty"])
+	pw.add_movement("move", "p", "v", [], [], ["spawner"])
+	pw.freeze()
+	pw.set_profiling(mode)
+	for i in 8:
+		pw.spawn({"p": Vector2(i % 4, i / 4), "v": Vector2.ZERO, "team": i % 2, "seen": 0})
+	for i in steps:
+		if pw.step(0.1) != OK:
+			break
+	return pw
+
+func test_profiling():
+	var plain = profiled_world(World.PROFILE_OFF, 5)
+	var timed = profiled_world(World.PROFILE_TIMED, 5)
+	var counted = profiled_world(World.PROFILE_COUNTERS, 5)
+	check(plain.profile().is_empty() and plain.profiling() == World.PROFILE_OFF,"no snapshot without profiling")
+	for key in ["p", "v", "seen"]:
+		check(plain.column(key) == timed.column(key) and plain.column(key) == counted.column(key),"profiling leaves %s unchanged" % key)
+	check(plain.count() == timed.count() and plain.count() == counted.count() and plain.tick == timed.tick,"profiling leaves entities unchanged")
+	var snap: Dictionary = counted.profile()
+	check(snap.tick == 4 and snap.mode == World.PROFILE_COUNTERS and snap.step_us == 0,"counters-only snapshot of the last tick")
+	var by := {}
+	for entry in snap.systems:
+		by[entry.label] = entry
+	check(by.g.kind == "grid" and by.g.ran and by.g.rows == 10 and by.push.kind == "native" and by.push.rows == 10,"grid and native rows")
+	check(by.look.kind == "script" and by.look.rows == 10 and by.look.callbacks == 1 and by.look.queries == 1 and by.look.id_bytes == 80 and by.look.gather_bytes == 120 and by.look.staged_bytes == 40 and by.look.elapsed_us == 0,"script counters")
+	check(by.empty.ran and by.empty.rows == 0 and by.empty.callbacks == 0 and by.empty.gather_bytes == 0,"empty system counted as run with no rows")
+	check(by.spawner.rows == 10 and snap.script_commands == 1 and by.move.records == 0,"deferred spawn counted")
+	var grid: Dictionary = snap.grids.g
+	check(grid.builds == 1 and grid.built == 10 and grid.script_queries == 1 and grid.queries == 11 and grid.returned <= 2 and grid.eligible >= grid.returned and grid.examined >= grid.matches,"grid counters: 10 native queries and 1 script query")
+	var t: Dictionary = timed.profile()
+	var elapsed := 0
+	for entry in t.systems:
+		elapsed += entry.elapsed_us
+	check(t.step_us >= elapsed and t.step_us > 0,"timed mode measures")
+	# A failed tick never replaces the snapshot.
+	var broken = profiled_world(World.PROFILE_COUNTERS, 5, 3)
+	check(broken.tick == 3 and broken.profile().tick == 2,"failed tick keeps the last good snapshot")
+	check(broken.set_profiling(7) != OK,"profiling mode validated")
+	# Turning profiling off and on between steps keeps results identical.
+	var toggled = profiled_world(World.PROFILE_OFF, 0)
+	for i in 5:
+		toggled.set_profiling(World.PROFILE_TIMED if i % 2 else World.PROFILE_OFF)
+		toggled.step(0.1)
+	check(toggled.column("p") == plain.column("p") and toggled.column("seen") == plain.column("seen"),"toggling profiling between steps")
+	# External payload: reads between steps.
+	toggled.set_profiling(World.PROFILE_COUNTERS)
+	toggled.column("p")
+	toggled.step(0.1)
+	check(toggled.profile().external_bytes == plain.count() * 8,"external snapshot payload counted separately")
+	for x in [plain, timed, counted, broken, toggled]:
+		x.close()
+
+func test_schedule():
+	var runs := []
+	var make := func() -> Variant:
+		var sw = World.new()
+		sw.define_value("x", World.F32)
+		sw.define_value("acc", World.F32)
+		sw.define_value("v", World.F32)
+		sw.add_batch_system("every", [], ["x"], func(batch, dt):
+			var x: PackedFloat32Array = batch.column("x")
+			for i in x.size():
+				x[i] += dt
+			return batch.submit("x", x))
+		sw.add_batch_system("sixth", [], ["acc"], func(batch, dt):
+			runs.append([sw.tick, dt])
+			var a: PackedFloat32Array = batch.column("acc")
+			for i in a.size():
+				a[i] += dt
+			return batch.submit("acc", a), [], [], ["every"])
+		sw.add_movement("move", "x", "v", [], [], ["sixth"])
+		return sw
+	var sw = make.call()
+	check(sw.schedule("sixth", 6, 6) != OK and sw.schedule("sixth", 0) != OK and sw.schedule("nope", 2) != OK,"schedule validation")
+	check(sw.schedule("sixth", 6, 2) == OK,"period 6, phase 2")
+	check(sw.freeze() == OK and sw.schedule("sixth", 2) != OK,"no schedule after freeze")
+	sw.set_profiling(World.PROFILE_COUNTERS)
+	sw.spawn({"x": 0.0, "acc": 0.0, "v": 0.0})
+	var deltas := [0.1, 0.2, 0.0, 0.05, 0.1, 0.1, 0.3, 0.1, 0.1, 0.1, 0.1, 0.1, 0.2]
+	for d in deltas:
+		sw.step(d)
+		if sw.tick == 4:
+			check(not sw.ran("sixth") and sw.ran("every"),"ran() reports skipped ticks")
+			var snap: Dictionary = sw.profile()
+			check(snap.systems[1].label == "sixth" and not snap.systems[1].ran and snap.systems[1].gather_bytes == 0 and snap.systems[1].rows == 0,"skipped script gathers nothing")
+	# Runs on ticks 2 and 8 with the time elapsed since freeze, then since its last run.
+	check(runs.size() == 2 and runs[0][0] == 2 and runs[1][0] == 8,"period 6 runs on its phase")
+	check(is_equal_approx(runs[0][1], 0.3) and is_equal_approx(runs[1][1], 0.05 + 0.1 + 0.1 + 0.3 + 0.1 + 0.1),"accumulated elapsed time, pauses and mixed deltas included")
+	var total := 0.0
+	for d in deltas:
+		total += d
+	check(is_equal_approx(sw.column("x")[0], total),"period 1 unchanged")
+	# Disabling and re-enabling starts a fresh interval without catching up.
+	check(sw.set_enabled("sixth", false) == OK and not sw.is_enabled("sixth"),"disable")
+	for i in 6:
+		sw.step(1.0)
+	check(runs.size() == 2,"disabled system does not run")
+	check(sw.set_enabled("sixth", true) == OK,"enable")
+	while runs.size() == 2:
+		sw.step(0.25)
+	check(runs[2][1] <= 6 * 0.25 + 0.001,"re-enabled system starts a fresh interval")
+	sw.close()
+	# Same inputs, same results: a restart reproduces the run.
+	var first_runs := runs.duplicate()
+	runs.clear()
+	var again = make.call()
+	again.schedule("sixth", 6, 2)
+	again.freeze()
+	again.spawn({"x": 0.0, "acc": 0.0, "v": 0.0})
+	for d in deltas:
+		again.step(d)
+	check(runs == first_runs.slice(0, 2),"restart reproduces the schedule")
+	again.close()
+	# Grids and command-recording systems run every step; grids queried by enabled kernels stay on.
+	var gw = World.new()
+	gw.define_value("p", World.VEC2_F32)
+	gw.define_value("v", World.VEC2_F32)
+	gw.define_value("life", World.F32)
+	gw.add_grid("g", "p", 1.0)
+	gw.add_native_system("push", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([1.0, 1.0]), ["g"])
+	gw.add_expire("expire", "life")
+	check(gw.schedule("g", 2) != OK and gw.schedule("expire", 2) != OK and gw.schedule("push", 3, 1) == OK,"schedule refuses grids and command producers")
+	check(gw.set_enabled("g", false) != OK and gw.set_enabled("push", false) == OK and gw.set_enabled("g", false) == OK and gw.set_enabled("push", true) != OK,"grid toggles guarded by consumers")
+	gw.close()
+
+func test_roll():
+	w = World.new()
+	w.define_value("p", World.VEC3_F32)
+	w.define_value("d", World.VEC3_F32)
+	w.define_value("r", World.F32)
+	w.define_value("flat", World.VEC2_F32)
+	w.define_value("a", World.F32)
+	w.freeze()
+	var dirs := [Vector3(0, 0, -1), Vector3(1, 2, -3).normalized(), Vector3(0.3, 0.1, 0.9).normalized(), Vector3(-1, 0, 0)]
+	var rolls := [0.0, PI / 2, -0.7, 2.5]
+	for i in dirs.size():
+		w.spawn({"p": Vector3(i, 0, 0), "d": dirs[i], "r": rolls[i]})
+	var buffer: PackedFloat32Array = w.transforms("p", [], [], {"facing": "d", "roll": "r"})
+	var ok := buffer.size() == 48
+	for i in dirs.size():
+		var want := Basis.looking_at(dirs[i]) * Basis(Vector3.BACK, rolls[i])
+		var got := Basis(Vector3(buffer[12 * i], buffer[12 * i + 4], buffer[12 * i + 8]),
+			Vector3(buffer[12 * i + 1], buffer[12 * i + 5], buffer[12 * i + 9]),
+			Vector3(buffer[12 * i + 2], buffer[12 * i + 6], buffer[12 * i + 10]))
+		ok = ok and got.x.is_equal_approx(want.x) and got.y.is_equal_approx(want.y) and got.z.is_equal_approx(want.z)
+	check(ok,"roll matches Basis.looking_at(facing) * Basis(BACK, roll)")
+	var plain: PackedFloat32Array = w.transforms("p", [], [], {"facing": "d"})
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	check(w.draw(mm, "p", [], [], {"facing": "d", "roll": "r"}) == 4 and mm.buffer == buffer and plain.size() == 48,"draw with roll")
+	check(w.transforms("p", [], [], {"roll": "r"}).is_empty() and w.last_error().contains("roll"),"roll needs facing")
+	check(w.transforms("p", [], [], {"facing": "d", "roll": "p"}).is_empty() and w.transforms("flat", [], [], {"facing": "a", "roll": "r"}).is_empty(),"roll needs an F32 column and 3D")
+	check(w.transforms("p", [], [], {"facing": "d", "roll": "r", "cull": AABB(Vector3(100, 100, 100), Vector3.ONE)}).is_empty() and w.draw(mm, "p", [], [], {"facing": "d", "roll": "r", "cull": AABB(Vector3(100, 100, 100), Vector3.ONE)}) == 0 and mm.visible_instance_count == 0,"roll with nothing visible")
+	w.close()
+
+func test_gather():
+	w = World.new()
+	w.define_value("p", World.VEC2_F32)
+	w.define_value("target", World.I64)
+	w.define_value("aim", World.VEC2_F32)
+	w.define_value("valid", World.I32)
+	w.define_value("hp", World.F32)
+	check(w.add_gather("bad", "p", "p", "aim", "valid") != OK and w.add_gather("bad", "target", "p", "p", "valid") != OK and w.add_gather("bad", "target", "p", "hp", "valid") != OK,"gather validation")
+	check(w.add_gather("aim", "target", "p", "aim", "valid") == OK,"gather kernel")
+	check(w.add_native_system("self", "gather_vec2", ["target", "aim", "valid"], [], [], [], PackedFloat32Array(), [], [], [], ["aim"]) != OK and w.last_error().contains("writes"),"no lookup of a written column")
+	check(w.add_native_system("short", "gather_vec2", ["target", "aim", "valid"]) != OK and w.last_error().contains("lookup"),"lookup count checked")
+	w.freeze()
+	var a: int = w.spawn({"p": Vector2(1, 2)})
+	var b: int = w.spawn({"p": Vector2(3, 4), "hp": 5.0})
+	var gone: int = w.spawn({"p": Vector2(5, 6)})
+	w.destroy(gone)
+	var got: Dictionary = w.gather(PackedInt64Array([b, gone, a, 0, b]), "p")
+	check(got.values == PackedVector2Array([Vector2(3, 4), Vector2.ZERO, Vector2(1, 2), Vector2.ZERO, Vector2(3, 4)]) and got.valid == PackedInt32Array([1, 0, 1, 0, 1]),"gather in requester order")
+	check(w.gather(PackedInt64Array([a, b]), "hp").valid == PackedInt32Array([0, 1]),"missing component is invalid")
+	check(w.gather(PackedInt64Array(), "p").values.is_empty() and w.gather(PackedInt64Array([a]), "nope").is_empty(),"gather edge cases")
+	var s1: int = w.spawn({"target": b, "aim": Vector2.ZERO, "valid": 0})
+	var s2: int = w.spawn({"target": gone, "aim": Vector2.ONE, "valid": 1})
+	check(w.step(0.1) == OK,"gather step")
+	var aims: Dictionary = w.gather(PackedInt64Array([s1, s2]), "aim")
+	var flags: Dictionary = w.gather(PackedInt64Array([s1, s2]), "valid")
+	check(aims.values == PackedVector2Array([Vector2(3, 4), Vector2.ZERO]) and flags.values == PackedInt32Array([1, 0]),"native gather by reference")
+	w.close()
+
+func test_impacts():
+	# A bolt within reach of two classes: add_hits damages both, add_impacts one.
+	for exclusive in [false, true]:
+		w = World.new()
+		w.define_value("p", World.VEC3_F32)
+		w.define_value("v", World.VEC3_F32)
+		w.define_value("damage", World.F32)
+		w.define_value("team", World.I32)
+		w.define_value("hp", World.F32)
+		w.define_value("armor", World.F32)
+		w.define_value("fighter", World.TAG)
+		w.define_value("destroyer", World.TAG)
+		w.define_value("bolt", World.TAG)
+		w.define_event("hits", {"at": World.VEC3_F32})
+		w.define_event("deaths", {"id": World.I64, "at": World.VEC3_F32, "v": World.VEC3_F32})
+		w.add_grid("fighters", "p", 4.0, ["fighter"], [], [], "team")
+		w.add_grid("destroyers", "p", 8.0, ["destroyer"], [], [], "team")
+		if exclusive:
+			check(w.add_impacts("bad", "p", "damage", "team", [], "hits") != OK and w.add_impacts("bad", "p", "damage", "team", [["fighters", "hp", -1.0]], "hits") != OK and w.add_impacts("bad", "p", "damage", "team", [["fighters", "team", 2.0]], "hits") != OK and w.add_impacts("bad", "p", "damage", "team", [["fighters", "hp", 2.0]], "deaths") != OK and w.add_impacts("bad", "p", "damage", "team", [["fighters", "hp", 2.0]], "hits", [], [], [], 5) != OK,"impact validation")
+			check(w.add_impacts("impact", "p", "damage", "team", [["fighters", "hp", 4.0], ["destroyers", "armor", 6.0]], "hits", ["bolt"]) == OK,"impacts")
+		else:
+			w.add_hits("hit_f", "p", "damage", "team", "fighters", "hp", "hits", 4.0, ["bolt"])
+			w.add_hits("hit_d", "p", "damage", "team", "destroyers", "armor", "hits", 6.0, ["bolt"])
+		check(w.add_deaths("die", "hp", "p", "deaths", ["fighter"], [], [], "v") == OK and w.add_deaths("bad", "hp", "p", "deaths", [], [], [], "damage") != OK,"deaths with velocity")
+		w.freeze()
+		var f: int = w.spawn({"p": Vector3(2, 0, 0), "v": Vector3(1, 0, 0), "team": 1, "hp": 10.0, "armor": 50.0, "fighter": true})
+		var d: int = w.spawn({"p": Vector3(0, 3, 0), "v": Vector3.ZERO, "team": 1, "hp": 100.0, "armor": 50.0, "destroyer": true})
+		w.spawn({"p": Vector3.ZERO, "damage": 10.0, "team": 0, "bolt": true})
+		check(w.step(0.1) == OK and w.event_count("hits") == (1 if exclusive else 2),"one impact per projectile" if exclusive else "add_hits damages each class")
+		var armor: float = w.gather(PackedInt64Array([d]), "armor").values[0]
+		check(armor == (50.0 if exclusive else 40.0) and w.gather(PackedInt64Array([f]), "hp").valid[0] == 1,"nearest class takes the hit")
+		check(w.step(0.1) == OK and not w.alive(f),"fighter dies")
+		var deaths: Dictionary = w.events("deaths")
+		check(deaths.id == PackedInt64Array([f]) and deaths.at == PackedVector3Array([Vector3(2, 0, 0)]) and deaths.v == PackedVector3Array([Vector3(1, 0, 0)]),"death event carries id, position and velocity")
+		w.close()
+	# Sweeps: a fast bolt crosses a ship between samples.
+	w = World.new()
+	w.define_value("p", World.VEC3_F32)
+	w.define_value("v", World.VEC3_F32)
+	w.define_value("damage", World.F32)
+	w.define_value("team", World.I32)
+	w.define_value("hp", World.F32)
+	w.define_value("ship", World.TAG)
+	w.define_event("hits", {"at": World.VEC3_F32})
+	w.add_grid("ships", "p", 8.0, ["ship"], [], [], "team")
+	check(w.add_sweeps("bad", "p", "damage", "damage", "team", [["ships", "hp", 6.0]], "hits", 0.0) != OK and w.add_sweeps("bad", "p", "v", "damage", "team", [["ships", "hp", 6.0]], "hits", -1.0) != OK,"sweep validation")
+	check(w.add_sweeps("sweep", "p", "v", "damage", "team", [["ships", "hp", 6.0]], "hits", 0.0, [], ["ship"]) == OK,"sweeps")
+	w.add_movement("move", "p", "v", [], [], ["sweep"])
+	w.freeze()
+	var ship: int = w.spawn({"p": Vector3.ZERO, "v": Vector3.ZERO, "team": 1, "hp": 100.0, "ship": true})
+	w.spawn({"p": Vector3(-7.5, 0, 0), "v": Vector3(150, 0, 0), "damage": 10.0, "team": 0})
+	check(w.step(0.1) == OK and w.event_count("hits") == 1 and is_equal_approx(w.events("hits").at[0].x, -6.0),"swept hit at the contact point")
+	check(w.gather(PackedInt64Array([ship]), "hp").values[0] == 90.0 and w.count() == 1,"sweep damage and destruction")
 	w.close()

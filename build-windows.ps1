@@ -2,6 +2,9 @@
 # Works from any PowerShell (5.1 or 7): if cl.exe is not on PATH, the newest
 # Visual Studio (2019, 2022, 18 or Build Tools) with the C++ x64 tools is
 # located with vswhere and its x64 environment is imported.
+# -Systems (or $env:SIM_ECS_SYSTEMS) adds a game's own kernel folder; see
+# examples/project_kernel/README.md.
+param([string]$Systems = $env:SIM_ECS_SYSTEMS)
 $ErrorActionPreference = "Stop"
 
 function Import-MsvcEnvironment {
@@ -29,7 +32,7 @@ try {
     Import-MsvcEnvironment
     $dest = "demo/addons/sim_ecs/bin"
     $dll = "$dest/sim_ecs.dll"
-    New-Item -ItemType Directory -Force -Path $dest, "build" | Out-Null
+    New-Item -ItemType Directory -Force -Path $dest, "build", "build/list" | Out-Null
 
     # Godot keeps the DLL open while the editor or a game is running.
     if (Test-Path $dll) {
@@ -40,10 +43,24 @@ try {
     # /fp:strict keeps IEEE semantics and disables FMA contraction, the MSVC
     # equivalent of -fno-fast-math -ffp-contract=off (design section 10).
     $flags = @("/nologo", "/O2", "/fp:strict", "/MT", "/W3", "/Brepro")
-    # The bridge, built-in kernels and any project kernels under systems/.
+    # The bridge, built-in kernels, kernels under systems/ and the -Systems folder.
     $sources = @(Get-ChildItem src/*.cpp, systems/*.cpp -ErrorAction SilentlyContinue | Resolve-Path -Relative)
+    $kernels = @(Get-ChildItem src/builtin_systems.cpp, systems/*.cpp -ErrorAction SilentlyContinue | Resolve-Path -Relative)
+    if ($Systems) {
+        if (-not (Test-Path $Systems -PathType Container)) { throw "-Systems is not a folder: $Systems" }
+        $project = @(Get-ChildItem (Join-Path $Systems "*.cpp") | ForEach-Object { $_.FullName })
+        $sources += $project
+        $kernels += $project
+    }
     & cl.exe @flags /EHsc /std:c++17 /Isrc /LD @sources /Fobuild\ /link /Brepro "/OUT:$dll" /IMPLIB:build/sim_ecs.lib
     if ($LASTEXITCODE -ne 0) { throw "Extension build failed" }
+
+    # List the registered kernels; a failed registration (such as a duplicate
+    # name) stops the build. The names go into this target's manifest.
+    & cl.exe /nologo /O1 /MT /EHsc /std:c++17 /Isrc tests/list_kernels.cpp @kernels /Fobuild\list\ /Febuild/list_kernels.exe | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Kernel lister build failed" }
+    & .\build\list_kernels.exe | Set-Content -Path build/kernels-windows.txt -Encoding ascii
+    if ($LASTEXITCODE -ne 0) { throw "Native kernel registration failed (see the messages above)" }
 
     # Seed the extension list before the first editor scan (same as prepare.py).
     $null = New-Item -ItemType Directory -Force -Path "demo/.godot"
@@ -53,6 +70,10 @@ try {
 
     $id = (Get-FileHash $dll -Algorithm SHA256).Hash.Substring(0, 10).ToLowerInvariant()
     Set-Content -Path "demo/addons/sim_ecs/build.txt" -Value "$id/windows" -Encoding ascii
+    $compiler = (& cmd.exe /c "cl.exe 2>&1" | Select-Object -First 1).ToString().Trim()
+    $python = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "py" }
+    & $python manifest.py windows $dll build/kernels-windows.txt $compiler $Systems
+    if ($LASTEXITCODE -ne 0) { throw "Manifest failed" }
     Write-Host "Built windows $id"
 } finally {
     Pop-Location

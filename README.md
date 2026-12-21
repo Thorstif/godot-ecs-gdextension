@@ -124,7 +124,7 @@ w.spawn_many({}, [&"p", &"v"], 100) # No values: pass a count.
 
 ## Native systems
 
-Hot loops belong in C++ kernels. A kernel is a captureless function over the rows of one matching table, with a typed signature of `Read<T>` and `Write<T>` terms, registered by name with a static `sim::Registrar` (src/native.hpp). Registration needs no change to the bridge or the GDScript facade: put the file in systems/ (or src/) and rebuild. All build scripts compile every .cpp in both folders.
+Hot loops belong in C++ kernels. A kernel is a captureless function over the rows of one matching table, with a typed signature of `Read<T>` and `Write<T>` terms, registered by name with a static `sim::Registrar` (src/native.hpp). Registration needs no change to the bridge or the GDScript facade: put the file in systems/ (or src/) and rebuild. All build scripts compile every .cpp in both folders, plus a game's own kernel folder passed as -Systems or SIM_ECS_SYSTEMS; [examples/project_kernel](examples/project_kernel/README.md) shows how to build and ship one, with per-target manifests.
 
 ```cpp
 // systems/drag.cpp
@@ -165,7 +165,8 @@ world.add_grid(&"ships", &"position", 50.0, [], [], [&"move"], &"team")
 world.add_native_system(&"spread", &"separate_vec2", [&"velocity", &"position"],
     [], [], [], PackedFloat32Array([40.0, 5.0]), [&"ships"])
 
-# From script, at any time: nearest first, ties broken by id.
+# From script, at any time: nearest first, ties broken by id. A limit selects the
+# nearest few without sorting the rest: about 28% faster at 8 of 128 matches.
 var enemies := world.nearby(&"ships", Vector2(100, 0), 300.0, {"other_key": 1, "limit": 5})
 ```
 
@@ -231,6 +232,58 @@ for at in hits.at:
 - Your own kernels take a last Commands<...> argument; see systems/README.md. Pass one entry per command slot to add_native_system: a prefab and its columns for a Spawn slot, a channel for an Event, a tag column for a Tag and a value column for a Field.
 - 1024 spawns and 1024 destroys per step from native kernels, at 10,240 entities, take about 80 us per step on Windows x64, including movement. The same churn from script takes about 145 us with spawn_many and destroy_many, and about 13 ms with one command per entity.
 
+### One impact per projectile, swept hits and richer deaths
+
+add_hits resolves one target class per system, and destroys commit only at the end of the step, so a shot within reach of a fighter and a destroyer bound to two add_hits systems damages both. add_impacts resolves a projectile family against up to four classes at once and lands at most one hit:
+
+```gdscript
+w.add_impacts(&"bolts", &"p", &"damage", &"team",
+    [[&"fighters", &"hp", 4.0], [&"destroyers", &"armor", 6.0], [&"carriers", &"armor", 10.0]],
+    &"hits", [&"bolt"], [], [], EcsWorld.IMPACT_NEAREST)
+```
+
+- Each class is [grid, health column, radius]. The grid must index the position kind and be keyed by the team column; radii must be finite and positive; the event channel has one field of the position's kind. Different health columns per class route damage, for example to armor.
+- IMPACT_NEAREST picks the lowest center distance across all classes, the rule add_hits uses within one. IMPACT_DEEPEST divides by each class's squared radius, favouring the target the shot is deepest inside. Ties go to the lower entity token, then the earlier class; an entity in two grids resolves once. Separate shots at one target add up.
+- add_sweeps is the continuous version for fast projectiles: over the step, the shot moves p + v t and each target its own velocity (looked up by token; none counts as at rest), and the shot hits whatever it reaches first, even between samples. The event reports the contact point. Rebuild the grids before movement and pass a max_target_speed that bounds every target. It deliberately changes hit rates compared with add_impacts.
+- add_deaths(..., velocity) emits an I64 token, the position and the velocity of each dying entity, captured before destruction. The token is stale by the time anyone reads the event; use it as a key, not a handle.
+
+## Reading other entities
+
+```gdscript
+# Script: one value per token, in order, with validity.
+var aim := w.gather(target_ids, &"p")      # {"values": PackedVector2Array, "valid": PackedInt32Array}
+# Native, every step: copy each row's target position into aim, with a flag.
+w.add_gather(&"aim", &"target", &"p", &"aim", &"aim_ok", [&"ship"], [], [&"steer"])
+```
+
+A stale token, a token of another world or an entity without the column gives valid 0 and a zero value. Reads see the world as the systems before them in the step left it. Kernels can do the same with a Lookup argument (systems/README.md), and cannot look up a column they write. At 10k references gather takes about 60 us natively, against about 1.7 ms for a script snapshot and an id map.
+
+## Scheduling and toggles
+
+```gdscript
+w.schedule(&"retarget", 6, 0)          # Before freeze: ticks where tick % 6 == 0.
+w.set_enabled(&"retarget", false)      # Between steps, before or after freeze.
+if w.ran(&"retarget"): pass            # Did it run in the step in progress or the last one?
+```
+
+- A skipped system gathers nothing and leaves its outputs as they were. The dependency order never changes.
+- With accumulate (the default) a scheduled system receives the simulation time since it last ran, summed over the skipped steps whatever their deltas; the first run receives the time since freeze. Re-enabling starts a fresh interval: no catch-up burst.
+- Grids and native systems that record commands or events run every step. A grid that an enabled native system queries cannot be disabled. Script systems that query a disabled grid see its last rebuild.
+- A period of 6 makes every sixth step heavy. To spread the cost, split the rule into six systems on fixed cohort tags with phases 0 to 5: in benchmark.gd a 3000-row script rule costs 2.9 ms every step, 2.9 ms every sixth step with period 6, and 0.5 ms every step as six cohorts.
+
+## Profiling
+
+```gdscript
+w.set_profiling(EcsWorld.PROFILE_TIMED)  # Or PROFILE_COUNTERS, or PROFILE_OFF (default).
+w.step(dt)
+var p := w.profile()                     # The last completed step's counters.
+```
+
+- Counters per system: rows, script callbacks, id, gathered and staged bytes, native commands and events recorded, and script grid queries. Times: the whole system, the time inside the extension for kernels and grid rebuilds, and the gather, callback and scatter phases of script systems. Script queries' time is nested inside callback time and never added twice.
+- Per grid: rebuilds and entries, queries (native and script), linear fallbacks, entries examined, radius matches, and for script queries the eligible results after filtering and the results returned. A retry at a wider radius counts as a second query.
+- Totals: step and commit time, script commands, native records, and external payload read by column, entities, transforms, draw and events between steps. Payload sizes leave out allocation overhead.
+- Profiling never changes results. A failed step never replaces the last snapshot. Overhead in benchmark.gd: under 3% for a 10k grid, separation and script step with counters or times.
+
 ## Script systems
 
 Register before freeze. The callback receives matching rows in packed batches. Every write column is also readable. Declare it once, in writes. This example uses a separate drag system after movement.
@@ -251,7 +304,7 @@ func drag(batch: EcsBatch, dt: float) -> Error:
 - Registration order breaks ties. The final three optional system arguments are required tags/values, exclusions and predecessor system names. Cycles and missing predecessors fail at freeze.
 - entities(required, excluded), count(required, excluded), column(key, required, excluded) and transforms(key, required, excluded) return snapshots. Use identical filters for corresponding IDs and values. Writes can move rows. Never treat row numbers as handles.
 - set_column checks packed type and full length. transforms returns a flat 8- or 12-float buffer per row for MultiMesh with no custom/color lanes. Samples use fixed groups, not a spatial partition.
-- transforms(key, required, excluded, options) also orients, scales and interpolates. options can hold facing (2D: an F32 angle in radians or a VEC2_F32 direction, 0 faces +X; 3D: a VEC3_F32 direction that the mesh's -Z axis turns toward), scale (an F32 column) and previous plus alpha. With previous, the drawn position is previous + (key - previous) * alpha. Keep previous up to date with add_copy(label, previous, key), registered before the systems that move key, and pass Engine.get_physics_interpolation_fraction() as alpha from _process so motion stays smooth when the display runs faster than physics. Set previous equal to key when spawning, or new entities streak in from the origin for one tick. Rows without an option's column are skipped. The rotation maths uses sqrt, sin and cos, so buffers are for drawing only and may differ in the last bits between platforms. demo/main.gd uses all of this.
+- transforms(key, required, excluded, options) also orients, scales and interpolates. options can hold facing (2D: an F32 angle in radians or a VEC2_F32 direction, 0 faces +X; 3D: a VEC3_F32 direction that the mesh's -Z axis turns toward), scale (an F32 column), roll (3D with facing: an F32 angle in radians about the mesh's own Z axis, the basis of Basis.looking_at(facing) * Basis(Vector3.BACK, roll); without it, buffers are unchanged) and previous plus alpha. With previous, the drawn position is previous + (key - previous) * alpha. Keep previous up to date with add_copy(label, previous, key), registered before the systems that move key, and pass Engine.get_physics_interpolation_fraction() as alpha from _process so motion stays smooth when the display runs faster than physics. Set previous equal to key when spawning, or new entities streak in from the origin for one tick. Rows without an option's column are skipped. The rotation maths uses sqrt, sin and cos, so buffers are for drawing only and may differ in the last bits between platforms. demo/main.gd uses all of this.
 - Culling: the cull option keeps only rows whose drawn position is inside a Rect2 (2D), an AABB (3D) or an Array of Planes with outward normals; cull_margin lets markers that straddle the edge stay, typically the mesh's radius. EcsWorld.view_planes_2d(node) and EcsWorld.view_planes_3d(camera, node) return the planes of what the viewport shows, in the local space of the node holding the MultiMesh. transforms() then returns only the kept rows. draw(multimesh, key, required, excluded, options) fills a MultiMesh in one call: it keeps instance_count at the full row count and sets visible_instance_count to the kept rows, so the MultiMesh is not reallocated as the view moves. Culling saves the transform work for off-screen rows and their GPU cost. At 50k rows with oriented, interpolated 2D transforms, a full buffer takes about 0.9 ms on Windows x64 and a view holding a quarter of the rows about 0.8 ms, since allocating the full buffer dominates; the gap grows with heavier transforms and smaller views.
 - spawn, spawn_many, add, remove, write, destroy and destroy_many apply immediately outside step. During callbacks they queue until the end of the tick. A negative spawn ticket can be used by subsequent queued commands. Resolve it after success and before the next step. Positive IDs include world, slot generation and index. Never serialize them as save IDs.
 - Batches are synchronous. Do not await, recurse or modify private fields. Submit every writable column once. A retained packed snapshot is safe, a retained batch cannot submit. Script callbacks must return an explicit Error. Engine script errors that do not propagate through the return value are outside this contract.

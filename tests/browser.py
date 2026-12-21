@@ -1,7 +1,9 @@
 """Exercise the exported game with and without isolation on loopback.
 
 Usage: python3 tests/browser.py. Passes only when the page reports both parity
-fixtures for the build in web-build.txt, without uncaught page errors.
+fixtures for the build in web-build.txt, without uncaught page errors. With
+SIM_ECS_SYSTEMS set (a build with a project kernel folder), the page must also
+report that the example project kernel matched its reference in the browser.
 """
 import os
 import functools
@@ -23,9 +25,11 @@ if not (root / "index.html").exists():
     raise SystemExit("Run web.sh first")
 build = (repo / "demo" / "addons" / "sim_ecs" / "web-build.txt").read_text().strip()
 
+kernel = bool(os.environ.get("SIM_ECS_SYSTEMS"))
 def matches(text, iso):
     return ("PASS" in text and "9fc5bab7" in text and build in text
-            and "coi=" + str(iso).lower() in text)
+            and "coi=" + str(iso).lower() in text
+            and (not kernel or "project kernel ok" in text))
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM"),args=["--enable-unsafe-swiftshader"])
     passed = []

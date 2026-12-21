@@ -11,6 +11,7 @@
 // last build until the next one. Entities with a non-finite position coordinate
 // are left out.
 #include "world.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +25,35 @@ struct Neighbor {
     Vec3 p;      // Position at the last build; z is 0 in a 2D grid.
     int32_t key; // The grid's key column at the last build, or 0 without one.
     float d2;    // Squared distance from the query point.
+};
+
+// The one nearest-first order: squared distance, then the lower entity token.
+inline bool nearer(const Neighbor &x, const Neighbor &y) {
+    return x.d2 < y.d2 || (x.d2 == y.d2 && x.id < y.id);
+}
+
+// Orders found nearest first and keeps the nearest limit entries (all for 0).
+// A limit below the count selects with a partial sort, O(M log K); otherwise
+// everything is sorted. Both give exactly the prefix a full sort would.
+inline void keep_nearest(std::vector<Neighbor> &found, uint64_t limit) {
+    // A lambda, not the function itself, so the comparison inlines.
+    auto order = [](const Neighbor &x, const Neighbor &y) { return nearer(x, y); };
+    if (limit && limit < found.size()) {
+        std::partial_sort(found.begin(), found.begin() + ptrdiff_t(limit), found.end(), order);
+        found.resize(size_t(limit));
+    } else {
+        std::sort(found.begin(), found.end(), order);
+    }
+}
+
+// Per-tick query counters for one grid, filled only while profiling is on.
+struct GridStats {
+    int64_t builds = 0;     // Rebuilds.
+    int64_t built = 0;      // Entries snapshotted by those rebuilds.
+    int64_t queries = 0;    // near() calls, native and script.
+    int64_t linear = 0;     // Queries that fell back to one linear pass.
+    int64_t examined = 0;   // Entries whose distance was computed.
+    int64_t matches = 0;    // Entries within the radius, before any filter.
 };
 
 class Grid {
@@ -43,6 +73,7 @@ class Grid {
     std::vector<Entry> scratch_;
     std::vector<Entry> entries_;
     bool built_ = false;
+    GridStats *stats_ = nullptr;  // Counters while profiling, else null.
 
     // Cell coordinates stay well inside int32 so ranges never overflow.
     static constexpr float LIMIT = 1073741824.0f; // 2^30
@@ -72,7 +103,8 @@ class Grid {
         }
         return d2;
     }
-    template<int D, class F> void near_in(const float *q, float radius, F &fn) const {
+    // Count is true only while profiling, so the plain path compiles as before.
+    template<int D, bool Count, class F> void near_in(const float *q, float radius, F &fn) const {
         const float r2 = radius * radius;
         int32_t lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
         uint64_t cells = 1;
@@ -84,10 +116,20 @@ class Grid {
         }
         // Wider than the table: one linear pass is cheaper and visits each entry once.
         if (cells > buckets_) {
+            int64_t matched = 0;
             for (const Entry &e : entries_) {
                 float d2 = dist2<D>(e, q);
-                if (d2 <= r2) fn(neighbor(e, d2));
+                if (d2 <= r2) {
+                    if constexpr (Count) ++matched;
+                    fn(neighbor(e, d2));
+                }
             }
+            if constexpr (Count) {
+                ++stats_->queries; ++stats_->linear;
+                stats_->examined += int64_t(entries_.size());
+                stats_->matches += matched;
+            }
+            (void)matched;
             return;
         }
         // A row of cells along x occupies consecutive buckets (wrapping at most
@@ -100,11 +142,14 @@ class Grid {
         uint32_t hit[BATCH];
         float hit_d2[BATCH];
         int count = 0;
+        int64_t examined = 0, matched = 0;
         auto flush = [&] {
+            if constexpr (Count) matched += count;
             for (int k = 0; k < count; ++k) fn(neighbor(entries_[hit[k]], hit_d2[k]));
             count = 0;
         };
         auto scan = [&](uint32_t from, uint32_t to, int32_t y, int32_t z) {
+            if constexpr (Count) examined += int64_t(start_[to]) - int64_t(start_[from]);
             for (uint32_t i = start_[from], end = start_[to]; i < end; ++i) {
                 const Entry &e = entries_[i];
                 const float d2 = dist2<D>(e, q);
@@ -125,6 +170,12 @@ class Grid {
                 }
             }
         flush();
+        if constexpr (Count) {
+            ++stats_->queries;
+            stats_->examined += examined;
+            stats_->matches += matched;
+        }
+        (void)examined; (void)matched;
     }
 
 public:
@@ -150,6 +201,8 @@ public:
     int position_field() const { return pos_; }
     float cell() const { return cell_; }
     size_t size() const { return entries_.size(); }
+    // Counts queries and rebuilds into stats until called again with null.
+    void profile(GridStats *stats) { stats_ = stats; }
 
     // Rebuilds the snapshot. Returns the number of entries, or -1 if unconfigured.
     int64_t build(World &w) {
@@ -186,6 +239,7 @@ public:
         entries_.resize(k);
         for (size_t i = 0; i < k; ++i) entries_[cursor_[hash_[i]]++] = scratch_[i];
         built_ = true;
+        if (stats_) { ++stats_->builds; stats_->built += int64_t(k); }
         return int64_t(k);
     }
 
@@ -194,8 +248,11 @@ public:
     template<class F> void near(const float *q, float radius, F &&fn) const {
         if (!built_ || !(radius >= 0)) return;
         for (int a = 0; a < dim_; ++a) if (!std::isfinite(q[a])) return;
-        if (dim_ == 2) near_in<2>(q, radius, fn);
-        else near_in<3>(q, radius, fn);
+        if (stats_) {
+            if (dim_ == 2) near_in<2, true>(q, radius, fn);
+            else near_in<3, true>(q, radius, fn);
+        } else if (dim_ == 2) near_in<2, false>(q, radius, fn);
+        else near_in<3, false>(q, radius, fn);
     }
     template<class F> void near(Vec2 q, float radius, F &&fn) const {
         const float p[3] = {q.x, q.y, 0.0f};
@@ -206,5 +263,21 @@ public:
         near(p, radius, fn);
     }
 };
+
+// The script query (EcsWorld.nearby): entries within radius of q whose key
+// passes the filter (mode 0 any, 1 equal to key, 2 other than key) and that are
+// still alive in w, nearest first, at most limit of them (0 for all). Returns
+// the number eligible before the limit.
+inline size_t query_nearest(const Grid &g, const World &w, const float *q, float radius, int mode, int32_t key,
+                            uint64_t limit, std::vector<Neighbor> &found) {
+    found.clear();
+    g.near(q, radius, [&](const Neighbor &n) {
+        if ((mode == 1 && n.key != key) || (mode == 2 && n.key == key) || w.mask(n.id) < 0) return;
+        found.push_back(n);
+    });
+    const size_t eligible = found.size();
+    keep_nearest(found, limit);
+    return eligible;
+}
 
 } // namespace sim

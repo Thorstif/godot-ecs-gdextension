@@ -162,6 +162,171 @@ func benchmark_transforms() -> bool:
 	w.close()
 	return true
 
+static func percentiles(samples: PackedFloat64Array) -> String:
+	samples.sort()
+	var n := samples.size()
+	return "p50 %.0f us  p95 %.0f us  max %.0f us" % [samples[n / 2], samples[n * 95 / 100], samples[n - 1]]
+
+# Script queries with and without a limit (E2): 10k entities, radius 8 holds
+# about 128 eligible entries, so a limit of 8 keeps 1 in 16. 1000 queries per sample.
+func benchmark_queries() -> bool:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 3
+	var w = World.new()
+	w.define_value("p", World.VEC2_F32)
+	w.add_grid("grid", "p", 4.0)
+	w.freeze()
+	w.populate(["p"], 10000)
+	var side := sqrt(10000 * PI * 64.0 / 128.0)
+	var p := PackedVector2Array()
+	p.resize(10000)
+	for i in 10000:
+		p[i] = Vector2(rng.randf() * side, rng.randf() * side)
+	w.set_column("p", p)
+	w.update_grid("grid")
+	for limit in [0, 8, 1]:
+		var samples := PackedFloat64Array()
+		var found := 0
+		for s in 40:
+			var t := Time.get_ticks_usec()
+			for i in 1000:
+				found += w.nearby("grid", p[i], 8.0, {"limit": limit} if limit else {}).size()
+			samples.append(Time.get_ticks_usec() - t)
+		print("query 1000 x r8 of 10k, limit %d: %s  returned %.1f" % [limit, percentiles(samples), found / 40000.0])
+	w.close()
+	return true
+
+# The same world stepped with profiling off, counting and timing (E1).
+func benchmark_profiling() -> bool:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 4
+	for mode in [World.PROFILE_OFF, World.PROFILE_COUNTERS, World.PROFILE_TIMED]:
+		var w = World.new()
+		w.define_value("p", World.VEC2_F32)
+		w.define_value("v", World.VEC2_F32)
+		w.add_grid("grid", "p", 2.0)
+		w.add_native_system("push", "separate_vec2", ["v", "p"], [], [], [], PackedFloat32Array([2.0, 0.1]), ["grid"])
+		w.add_batch_system("move", ["v"], ["p"], move, [], [], ["push"])
+		w.freeze()
+		w.set_profiling(mode)
+		w.populate(["p", "v"], 10000)
+		var side := sqrt(10000 * PI * 4.0 / 8.0)
+		var p := PackedVector2Array()
+		p.resize(10000)
+		for i in 10000:
+			p[i] = Vector2(rng.randf() * side, rng.randf() * side)
+		w.set_column("p", p)
+		var samples := PackedFloat64Array()
+		for i in 120:
+			var t := Time.get_ticks_usec()
+			if w.step(1.0 / 64) != OK:
+				printerr(w.last_error())
+				return false
+			if i >= 20:
+				samples.append(Time.get_ticks_usec() - t)
+		print("profiling %s, grid + separate + script 10k: %s" % [["off", "counters", "timed"][mode], percentiles(samples)])
+		w.close()
+	return true
+
+var heavy_rows := 0
+
+# Stands in for an expensive decision rule: a few hundred operations per row.
+func heavy(b, _dt):
+	var v: PackedVector2Array = b.column("v")
+	for i in v.size():
+		var a := v[i]
+		for k in 20:
+			a = a.rotated(0.01)
+		v[i] = a
+	heavy_rows += v.size()
+	return b.submit("v", v)
+
+# One heavy rule every step, every 6th step, or in 6 cohorts with phases 0-5 (E6).
+func benchmark_schedule() -> bool:
+	for plan in ["every step", "period 6", "6 cohorts"]:
+		var w = World.new()
+		w.define_value("p", World.VEC2_F32)
+		w.define_value("v", World.VEC2_F32)
+		var tags := []
+		for c in 6:
+			tags.append(StringName("c%d" % c))
+			w.define_value(tags[c], World.TAG)
+		if plan == "6 cohorts":
+			for c in 6:
+				w.add_batch_system(StringName("heavy%d" % c), [], ["v"], heavy, [tags[c]])
+				w.schedule(StringName("heavy%d" % c), 6, c)
+		else:
+			w.add_batch_system("heavy", [], ["v"], heavy)
+			if plan == "period 6":
+				w.schedule("heavy", 6, 0)
+		w.add_movement("move", "p", "v")
+		w.freeze()
+		for c in 6:
+			w.populate(["p", "v", tags[c]], 500)
+		heavy_rows = 0
+		var samples := PackedFloat64Array()
+		for i in 132:
+			var t := Time.get_ticks_usec()
+			if w.step(1.0 / 64) != OK:
+				printerr(w.last_error())
+				return false
+			if i >= 12:
+				samples.append(Time.get_ticks_usec() - t)
+		print("heavy rule 3000 rows, %s: %s  rows per step %.0f" % [plan, percentiles(samples), heavy_rows / 132.0])
+		w.close()
+	return true
+
+# Reading another entity's position by token (E7): the native gather kernel with
+# random or clustered references, against a script snapshot plus an id map.
+func benchmark_gather() -> bool:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 6
+	for layout in ["random", "clustered"]:
+		var w = World.new()
+		w.define_value("p", World.VEC2_F32)
+		w.define_value("target", World.I64)
+		w.define_value("aim", World.VEC2_F32)
+		w.define_value("ok", World.I32)
+		w.add_gather("aim", "target", "p", "aim", "ok")
+		w.freeze()
+		w.populate(["p"], 10000)
+		var ids: PackedInt64Array = w.entities(["p"])
+		var refs := PackedInt64Array()
+		refs.resize(10000)
+		for i in 10000:
+			refs[i] = ids[rng.randi() % 10000] if layout == "random" else ids[i]
+		w.spawn_many({"target": refs}, ["aim", "ok"])
+		var samples := PackedFloat64Array()
+		for i in 60:
+			var t := Time.get_ticks_usec()
+			w.step(1.0 / 64)
+			if i >= 10:
+				samples.append(Time.get_ticks_usec() - t)
+		print("gather 10k, native %s: %s" % [layout, percentiles(samples)])
+		if layout == "random":
+			samples.clear()
+			for i in 20:
+				var t := Time.get_ticks_usec()
+				var snapshot: PackedVector2Array = w.column("p")
+				var tokens: PackedInt64Array = w.entities(["p"])
+				var index := {}
+				for k in tokens.size():
+					index[tokens[k]] = k
+				var out := PackedVector2Array()
+				out.resize(refs.size())
+				for k in refs.size():
+					out[k] = snapshot[index[refs[k]]]
+				samples.append(Time.get_ticks_usec() - t)
+			print("gather 10k, script snapshot + id map: %s" % percentiles(samples))
+			samples.clear()
+			for i in 20:
+				var t := Time.get_ticks_usec()
+				w.gather(refs, "p")
+				samples.append(Time.get_ticks_usec() - t)
+			print("gather 10k, EcsWorld.gather: %s" % percentiles(samples))
+		w.close()
+	return true
+
 func _init():
 	for scripted in [false,true]:
 		var w = World.new()
@@ -206,4 +371,8 @@ func _init():
 	if not benchmark_transforms():
 		quit(1)
 		return
+	for bench in [benchmark_queries, benchmark_profiling, benchmark_schedule, benchmark_gather]:
+		if not bench.call():
+			quit(1)
+			return
 	quit()

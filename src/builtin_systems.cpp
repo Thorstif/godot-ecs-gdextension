@@ -3,6 +3,7 @@
 // contraction into FMA, so the section 10 parity traces stay bit-exact.
 #include "native.hpp"
 #include <cmath>
+#include <utility>
 
 namespace {
 using namespace sim;
@@ -176,19 +177,161 @@ template<class T> void hit(Rows<Read<T>, Read<float>, Read<int32_t>> rows, float
     const Id *ids = rows.ids();
     const Grid &targets = grids[0];
     for (size_t i = 0; i < rows.size(); ++i) {
-        Id best = 0;
-        float best_d2 = 0;
+        Neighbor best{};
         targets.near(p[i], radius, [&](const Neighbor &n) {
             if (n.key == team[i] || n.id == ids[i]) return;
-            if (!best || n.d2 < best_d2 || (n.d2 == best_d2 && n.id < best)) {
-                best = n.id;
-                best_d2 = n.d2;
-            }
+            if (!best.id || nearer(n, best)) best = n;
         });
-        if (!best) continue;
-        cmd.template add<0>(best, -damage[i]);
+        if (!best.id) continue;
+        cmd.template add<0>(best.id, -damage[i]);
         cmd.template emit<1>(p[i]);
         cmd.destroy(ids[i]);
+    }
+}
+
+// Commands for N target classes: one Field<float> per class, then Event<T>.
+template<class T, int N, class... Acc> struct per_class {
+    using type = typename per_class<T, N - 1, Field<float>, Acc...>::type;
+};
+template<class T, class... Acc> struct per_class<T, 0, Acc...> { using type = Commands<Acc..., Event<T>>; };
+template<class Cmd, size_t... J> void add_to(const Cmd &cmd, int slot, Id id, float delta, std::index_sequence<J...>) {
+    ((slot == int(J) ? cmd.template add<J>(id, delta) : void()), ...);
+}
+
+// One candidate target across classes: the grid it was found in and its score.
+struct Candidate {
+    Id id = 0;
+    int grid = 0;
+    float score = 0;
+    // Lower score, then lower token, then the earlier grid; a token in two
+    // grids with the same score resolves to the first of them.
+    bool beats(const Candidate &o) const {
+        return !o.id || score < o.score || (score == o.score && (id < o.id || (id == o.id && grid < o.grid)));
+    }
+};
+
+// Terms: position, damage, team (read). Grids: N, one per target class, each
+// keyed by team. Params: [policy, radius per grid]. Commands: one Field(health)
+// per grid, then Event(position).
+// Each projectile hits at most one target in all N grids together: the one
+// with the lowest score of another team within that grid's radius. Policy 0
+// scores the squared center distance, so classes compete on distance alone;
+// policy 1 scores squared distance over squared radius, so the target the
+// projectile is deepest inside wins. Ties go to the lower token. The winner's
+// field for its grid loses damage, the projectile emits its position and is
+// destroyed. Grids with a radius that is not positive and finite are skipped.
+template<class T, int N> void impact(Rows<Read<T>, Read<float>, Read<int32_t>> rows, float, Params params,
+                                     Grids grids, typename per_class<T, N>::type cmd) {
+    const bool relative = params[0] == 1.0f;
+    float radius[N], inv2[N];
+    for (int g = 0; g < N; ++g) {
+        radius[g] = params[size_t(1 + g)];
+        inv2[g] = 1.0f / (radius[g] * radius[g]);
+    }
+    auto p = rows.template col<0>();
+    auto damage = rows.template col<1>();
+    auto team = rows.template col<2>();
+    const Id *ids = rows.ids();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        Candidate best;
+        for (int g = 0; g < N; ++g) {
+            if (!(radius[g] > 0) || !std::isfinite(radius[g])) continue;
+            grids[g].near(p[i], radius[g], [&](const Neighbor &n) {
+                if (n.key == team[i] || n.id == ids[i]) return;
+                const Candidate c{n.id, g, relative ? n.d2 * inv2[g] : n.d2};
+                if (c.beats(best)) best = c;
+            });
+        }
+        if (!best.id) continue;
+        add_to(cmd, best.grid, best.id, -damage[i], std::make_index_sequence<N>{});
+        cmd.template emit<N>(p[i]);
+        cmd.destroy(ids[i]);
+    }
+}
+
+inline float dot(Vec2 a, Vec2 b) { return a.x * b.x + a.y * b.y; }
+inline float dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline Vec2 minus(Vec2 a, Vec2 b) { return {a.x - b.x, a.y - b.y}; }
+inline Vec3 minus(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline Vec2 along(Vec2 p, Vec2 v, float t) { return {p.x + v.x * t, p.y + v.y * t}; }
+inline Vec3 along(Vec3 p, Vec3 v, float t) { return {p.x + v.x * t, p.y + v.y * t, p.z + v.z * t}; }
+inline Vec2 as(Vec2, const Vec3 &q) { return {q.x, q.y}; }
+inline Vec3 as(Vec3, const Vec3 &q) { return q; }
+
+// Earliest time in [0, span] at which a point at d (relative to a sphere's
+// center) moving at w is within radius, or -1 if it never is. Starting inside
+// counts as time 0. Exact tangency counts as contact.
+template<class T> float contact(T d, T w, float radius, float span) {
+    const float c = dot(d, d) - radius * radius;
+    if (c <= 0) return 0.0f;
+    const float a = dot(w, w), b = dot(d, w);
+    if (!(a > 0) || b >= 0) return -1.0f; // At rest relative to it, or moving apart.
+    const float disc = b * b - a * c;
+    if (disc < 0) return -1.0f;
+    const float t = (-b - std::sqrt(disc)) / a;
+    return t >= 0 && t <= span ? t : -1.0f;
+}
+
+// Terms: position, velocity, damage, team (read). Grids: N, one per target
+// class, each keyed by team. Params: [max target speed, radius per grid].
+// Lookup: the targets' velocity (a target without it counts as at rest).
+// Commands: one Field(health) per grid, then Event(position).
+// Continuous version of impact: over this step's interval [0, dt] the
+// projectile moves p + v t and each target q + u t from its grid position.
+// It hits the target with the earliest contact (initial overlap is time 0),
+// ties to the lower token, then the earlier grid; it emits its position at
+// contact and is destroyed at the end of the step. Grids must hold positions
+// from the start of the interval (rebuilt before movement), and max target
+// speed must bound every target's speed, or a fast target can be missed.
+template<class T, int N> void sweep(Rows<Read<T>, Read<T>, Read<float>, Read<int32_t>> rows, float dt,
+                                    Params params, Grids grids, Lookup<Read<T>> velocity,
+                                    typename per_class<T, N>::type cmd) {
+    const float vmax = params[0];
+    if (!(vmax >= 0) || !(dt >= 0)) return;
+    auto p = rows.template col<0>();
+    auto v = rows.template col<1>();
+    auto damage = rows.template col<2>();
+    auto team = rows.template col<3>();
+    const Id *ids = rows.ids();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const T mid = along(p[i], v[i], 0.5f * dt);
+        const float half = 0.5f * dt * std::sqrt(dot(v[i], v[i]));
+        Candidate best;
+        for (int g = 0; g < N; ++g) {
+            const float radius = params[size_t(1 + g)];
+            if (!(radius > 0) || !std::isfinite(radius)) continue;
+            grids[g].near(mid, radius + half + vmax * dt, [&](const Neighbor &n) {
+                if (n.key == team[i] || n.id == ids[i]) return;
+                T u{};
+                velocity.template get<0>(n.id, u);
+                const T q = as(T{}, n.p);
+                const float t = contact(minus(p[i], q), minus(v[i], u), radius, dt);
+                if (t < 0) return;
+                const Candidate c{n.id, g, t};
+                if (c.beats(best)) best = c;
+            });
+        }
+        if (!best.id) continue;
+        add_to(cmd, best.grid, best.id, -damage[i], std::make_index_sequence<N>{});
+        cmd.template emit<N>(along(p[i], v[i], best.score));
+        cmd.destroy(ids[i]);
+    }
+}
+
+// Terms: reference token (read), value (written), validity (written).
+// Lookup: the value column. Copies each referenced entity's value, with
+// validity 1; a stale token or a target without the column gives 0 and a
+// zero value.
+template<class T> void gather(Rows<Read<int64_t>, Write<T>, Write<int32_t>> rows, float, Params,
+                              Lookup<Read<T>> source) {
+    auto ref = rows.template col<0>();
+    auto out = rows.template col<1>();
+    auto valid = rows.template col<2>();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        T value{};
+        const bool ok = source.template get<0>(ref[i], value);
+        out[i] = value;
+        valid[i] = ok;
     }
 }
 
@@ -201,6 +344,22 @@ template<class T> void die(Rows<Read<float>, Read<T>> rows, float, Params, Comma
     for (size_t i = 0; i < rows.size(); ++i)
         if (health[i] <= 0) {
             cmd.template emit<0>(p[i]);
+            cmd.destroy(ids[i]);
+        }
+}
+
+// Terms: health, position, velocity (read). Commands: Event(token, position,
+// velocity). As die, with the values captured before the entity is destroyed:
+// the token is stale by the time the event is read.
+template<class T> void die_full(Rows<Read<float>, Read<T>, Read<T>> rows, float, Params,
+                                Commands<Event<int64_t, T, T>> cmd) {
+    auto health = rows.template col<0>();
+    auto p = rows.template col<1>();
+    auto v = rows.template col<2>();
+    const Id *ids = rows.ids();
+    for (size_t i = 0; i < rows.size(); ++i)
+        if (health[i] <= 0) {
+            cmd.template emit<0>(ids[i], p[i], v[i]);
             cmd.destroy(ids[i]);
         }
 }
@@ -229,5 +388,28 @@ const Registrar builtins[] = {
     {"hit_vec3", hit<Vec3>, 1, 1},
     {"die_vec2", die<Vec2>},
     {"die_vec3", die<Vec3>},
+    {"die_full_vec2", die_full<Vec2>},
+    {"die_full_vec3", die_full<Vec3>},
+    {"impact1_vec2", impact<Vec2, 1>, 2, 1},
+    {"impact2_vec2", impact<Vec2, 2>, 3, 2},
+    {"impact3_vec2", impact<Vec2, 3>, 4, 3},
+    {"impact4_vec2", impact<Vec2, 4>, 5, 4},
+    {"impact1_vec3", impact<Vec3, 1>, 2, 1},
+    {"impact2_vec3", impact<Vec3, 2>, 3, 2},
+    {"impact3_vec3", impact<Vec3, 3>, 4, 3},
+    {"impact4_vec3", impact<Vec3, 4>, 5, 4},
+    {"sweep1_vec2", sweep<Vec2, 1>, 2, 1},
+    {"sweep2_vec2", sweep<Vec2, 2>, 3, 2},
+    {"sweep3_vec2", sweep<Vec2, 3>, 4, 3},
+    {"sweep4_vec2", sweep<Vec2, 4>, 5, 4},
+    {"sweep1_vec3", sweep<Vec3, 1>, 2, 1},
+    {"sweep2_vec3", sweep<Vec3, 2>, 3, 2},
+    {"sweep3_vec3", sweep<Vec3, 3>, 4, 3},
+    {"sweep4_vec3", sweep<Vec3, 4>, 5, 4},
+    {"gather_i32", gather<int32_t>},
+    {"gather_i64", gather<int64_t>},
+    {"gather_f32", gather<float>},
+    {"gather_vec2", gather<Vec2>},
+    {"gather_vec3", gather<Vec3>},
 };
 } // namespace

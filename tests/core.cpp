@@ -751,8 +751,434 @@ static void commands(){
     assert(!live(b,s));
 }
 
+// Bounded nearest selection (E2) against the reference: every eligible entry,
+// fully sorted, then truncated. Ordered ids must match exactly.
+static void nearest(){
+    std::mt19937 rng(11);
+    for(int dim : {2,3}) {
+        World w;
+        int p=w.define(dim==2 ? V2 : V3), team=w.define(I32);
+        std::vector<Id> ids;
+        auto add=[&](float x,float y,float z,int32_t k){
+            Id id=w.spawn(bit(p)|bit(team));
+            const float v[3]={x,y,z};
+            w.put(id,p,v); w.put(id,team,&k);
+            ids.push_back(id);
+            return id;
+        };
+        std::uniform_real_distribution<float> spread(-80.0f,80.0f);
+        for(int i=0;i<2500;++i) add(spread(rng),spread(rng),spread(rng),i%3);
+        // Ties: a ring of points at equal distance from the origin, and coincident points.
+        for(int i=0;i<24;++i) add(i%2 ? 5.0f : -5.0f, 0.0f, 0.0f, i%3);
+        for(int i=0;i<24;++i) add(0.0f, i%2 ? 5.0f : -5.0f, 0.0f, i%3);
+        for(int i=0;i<60;++i) add(-3.25f,-3.25f,-3.25f,i%2); // A dense cluster at negative coordinates.
+        Grid g;
+        assert(g.configure(w,p,team,0,0,4.0f) && g.build(w)>0);
+        // Some entities die after the build: the query must drop them.
+        for(size_t i=0;i<ids.size();i+=17) w.erase(ids[i]);
+        auto reference=[&](const float *q,float r,int mode,int32_t key,uint64_t limit){
+            std::vector<Neighbor> all;
+            g.near(q,r,[&](const Neighbor &n){
+                if((mode==1 && n.key!=key) || (mode==2 && n.key==key) || w.mask(n.id)<0) return;
+                all.push_back(n);
+            });
+            std::sort(all.begin(),all.end(),nearer);
+            if(limit && all.size()>limit) all.resize(size_t(limit));
+            std::vector<Id> out;
+            for(auto &n : all) out.push_back(n.id);
+            return out;
+        };
+        std::vector<Neighbor> found;
+        auto check=[&](const float *q,float r,int mode,int32_t key,uint64_t limit){
+            const size_t eligible=query_nearest(g,w,q,r,mode,key,limit,found);
+            std::vector<Id> got;
+            for(auto &n : found) got.push_back(n.id);
+            assert(got==reference(q,r,mode,key,limit));
+            assert(found.size()==(limit && limit<eligible ? limit : eligible));
+            return eligible;
+        };
+        const float radii[]={0.0f,1.0f,4.0f,5.0f,12.0f,40.0f,1e30f}; // 5 sits exactly on the ring; 1e30 is the linear fallback.
+        for(int trial=0;trial<300;++trial) {
+            float q[3]={spread(rng),spread(rng),dim==3 ? spread(rng) : 0.0f};
+            if(trial%5==0) {q[0]=0; q[1]=0; q[2]=0;}
+            if(trial%7==0) {q[0]=-3.25f; q[1]=-3.25f; q[2]=dim==3 ? -3.25f : 0.0f;}
+            const float r=radii[trial%7];
+            const int mode=trial%3;
+            for(uint64_t limit : {uint64_t(0),uint64_t(1),uint64_t(10)}) {
+                const size_t m=check(q,r,mode,1,limit);
+                check(q,r,mode,1,m);       // A limit equal to the eligible count.
+                check(q,r,mode,1,m+5);     // And above it.
+            }
+        }
+        // Empty matches.
+        const float far[3]={1e6f,1e6f,dim==3 ? 1e6f : 0.0f};
+        assert(check(far,1.0f,0,0,1)==0 && found.empty());
+    }
+    std::puts("nearest: bounded selection matches the full sort");
+}
+
+// Grid counters (E1): off by default; while on, they add up to what was done.
+static void grid_profile(){
+    World w;
+    int p=w.define(V2);
+    for(int i=0;i<100;++i) {
+        Id id=w.spawn(bit(p));
+        const float v[2]={float(i%10),float(i/10)};
+        w.put(id,p,v);
+    }
+    Grid g;
+    GridStats st;
+    assert(g.configure(w,p,-1,0,0,1.0f));
+    g.build(w);
+    int calls=0;
+    g.near(Vec2{5,5},1.5f,[&](const Neighbor&){++calls;});
+    assert(st.queries==0 && st.builds==0);
+    g.profile(&st);
+    g.build(w);
+    int matched=0;
+    g.near(Vec2{5,5},1.5f,[&](const Neighbor&){++matched;});
+    assert(matched==calls && st.builds==1 && st.built==100 && st.queries==1 && st.linear==0 &&
+           st.matches==matched && st.examined>=matched);
+    // A radius wider than the table falls back to one pass over every entry.
+    g.near(Vec2{5,5},1e6f,[&](const Neighbor&){});
+    assert(st.queries==2 && st.linear==1 && st.matches==matched+100 && st.examined>=100+matched);
+    g.profile(nullptr);
+    g.near(Vec2{5,5},1.5f,[&](const Neighbor&){});
+    assert(st.queries==2);
+}
+
+// A shooting range: ship classes in separate grids, keyed by team.
+struct Range {
+    World w;
+    int pos, vel, damage, team, hp, armor;
+    std::vector<Grid> grids;
+    CommandState cs;
+    Range() {
+        pos=w.define(V3); vel=w.define(V3); damage=w.define(F32); team=w.define(I32);
+        hp=w.define(F32); armor=w.define(F32);
+        Channel hits;
+        hits.fields=1; hits.kinds[0]=V3;
+        cs.channels.push_back(hits);
+    }
+    Id ship(int cls, Vec3 at, int32_t side, Vec3 v = Vec3{0,0,0}) {
+        (void)cls;
+        Id id=w.spawn(bit(pos)|bit(vel)|bit(team)|bit(hp)|bit(armor)|bit(12+cls));
+        const float full=100.0f, plate=50.0f;
+        w.put(id,pos,&at); w.put(id,vel,&v); w.put(id,team,&side); w.put(id,hp,&full); w.put(id,armor,&plate);
+        return id;
+    }
+    Id shot(Vec3 at, Vec3 v, float dmg, int32_t side) {
+        Id id=w.spawn(bit(pos)|bit(vel)|bit(damage)|bit(team));
+        w.put(id,pos,&at); w.put(id,vel,&v); w.put(id,damage,&dmg); w.put(id,team,&side);
+        return id;
+    }
+    void classes(int n) {
+        while(w.define(TAG)<12+n-1) {}
+        grids.resize(size_t(n));
+        for(int c=0;c<n;++c) {
+            assert(grids[c].configure(w,pos,team,bit(12+c),0,8.0f));
+        }
+        // One Field slot per class, then the event.
+        for(int c=0;c<n;++c) { Slot s; s.kind=FIELD_SLOT; s.target=hp; cs.slots.push_back(s); }
+        Slot e; e.kind=EVENT_SLOT; e.target=0; cs.slots.push_back(e);
+    }
+    void build() { for(auto &g : grids) g.build(w); }
+    float health(Id id) { float v=0; w.get(id,hp,&v); return v; }
+    float plating(Id id) { float v=0; w.get(id,armor,&v); return v; }
+    bool impact(std::vector<float> params) {
+        const int n=int(grids.size());
+        const Grid *bound[4];
+        for(int c=0;c<n;++c) bound[c]=&grids[c];
+        int fields[]={pos,damage,team};
+        char name[32];
+        std::snprintf(name,sizeof name,"impact%d_vec3",n);
+        return run_native(w,Registry::get().find(name),fields,3,0,bit(hp),0.0f,Params{params.data(),params.size()},
+                          Grids{bound,n},nullptr,0,&cs,0,n+1);
+    }
+    bool sweep(std::vector<float> params, float dt) {
+        const int n=int(grids.size());
+        const Grid *bound[4];
+        for(int c=0;c<n;++c) bound[c]=&grids[c];
+        int fields[]={pos,vel,damage,team};
+        int look[]={vel};
+        char name[32];
+        std::snprintf(name,sizeof name,"sweep%d_vec3",n);
+        return run_native(w,Registry::get().find(name),fields,4,0,bit(hp),dt,Params{params.data(),params.size()},
+                          Grids{bound,n},nullptr,0,&cs,0,n+1,nullptr,look,1);
+    }
+    std::vector<Vec3> events() {
+        const Channel &c=cs.channels[0];
+        std::vector<Vec3> out(c.ready_rows);
+        if(c.ready_rows) std::memcpy(out.data(),c.ready[0].data(),c.ready_rows*12);
+        return out;
+    }
+};
+
+// Exclusive impacts (E4): one hit per projectile across every class.
+static void impacts(){
+    {
+        // Overlapping classes: a fighter and a destroyer both within reach.
+        Range r;
+        r.classes(2);
+        Id fighter=r.ship(0,Vec3{2,0,0},1), destroyer=r.ship(1,Vec3{0,3,0},1);
+        Id bolt=r.shot(Vec3{0,0,0},Vec3{0,0,0},10.0f,0);
+        r.build();
+        // Policy 0: nearest center; radii 4 for fighters, 6 for destroyers.
+        assert(r.impact({0.0f,4.0f,6.0f}));
+        r.cs.apply(r.w);
+        assert(r.health(fighter)==90.0f && r.health(destroyer)==100.0f && !live(r.w,bolt) && r.events().size()==1);
+        // Policy 1: deepest relative to the class radius: 4/16 for the fighter, 9/144 for the destroyer.
+        Id bolt2=r.shot(Vec3{0,0,0},Vec3{0,0,0},10.0f,0);
+        r.build();
+        assert(r.impact({1.0f,4.0f,12.0f}));
+        r.cs.apply(r.w);
+        assert(r.health(fighter)==90.0f && r.health(destroyer)==90.0f && !live(r.w,bolt2));
+    }
+    {
+        // Duplicate membership and equal distances: lower token, then earlier class.
+        Range r;
+        r.classes(2);
+        Id a=r.ship(0,Vec3{1,0,0},1), b=r.ship(0,Vec3{-1,0,0},1);
+        r.build();
+        // Put a in the second grid as well, by tagging it.
+        r.w.change(a,r.w.mask(a)|bit(13));
+        r.build();
+        r.shot(Vec3{0,0,0},Vec3{0,0,0},5.0f,0);
+        assert(r.impact({0.0f,4.0f,4.0f}));
+        r.cs.apply(r.w);
+        const Id low=a<b ? a : b, high=a<b ? b : a;
+        assert(r.health(low)==95.0f && r.health(high)==100.0f && r.events().size()==1);
+    }
+    {
+        // Friendly-only shots hit nothing and survive; several shots on one ship add up.
+        Range r;
+        r.classes(1);
+        Id ship=r.ship(0,Vec3{0,0,0},1);
+        Id friendly=r.shot(Vec3{0,0,0},Vec3{0,0,0},10.0f,1);
+        r.shot(Vec3{0.5f,0,0},Vec3{0,0,0},10.0f,0);
+        r.shot(Vec3{-0.5f,0,0},Vec3{0,0,0},7.0f,0);
+        r.build();
+        assert(r.impact({0.0f,2.0f}));
+        r.cs.apply(r.w);
+        assert(live(r.w,friendly) && r.health(ship)==83.0f && r.events().size()==2);
+    }
+    {
+        // Light armor routing: each class's Field slot names its own column.
+        Range r;
+        r.classes(2);
+        r.cs.slots[1].target=r.armor; // Destroyers lose armor, fighters health.
+        Id destroyer=r.ship(1,Vec3{0,0,0},1);
+        r.shot(Vec3{1,0,0},Vec3{0,0,0},10.0f,0);
+        r.build();
+        assert(r.impact({0.0f,4.0f,4.0f}));
+        r.cs.apply(r.w);
+        assert(r.health(destroyer)==100.0f && r.plating(destroyer)==40.0f);
+    }
+    {
+        // A projectile that also expires this step still lands its hit once.
+        Range r;
+        r.classes(1);
+        int life=r.w.define(F32);
+        Id ship=r.ship(0,Vec3{0,0,0},1);
+        Id bolt=r.shot(Vec3{1,0,0},Vec3{0,0,0},10.0f,0);
+        r.w.change(bolt,r.w.mask(bolt)|bit(life));
+        const float little=0.01f;
+        r.w.put(bolt,life,&little);
+        r.build();
+        assert(r.impact({0.0f,4.0f}));
+        int lf[]={life};
+        assert(run_native(r.w,Registry::get().find("expire"),lf,1,0,0,0.1f,Params{},Grids{},nullptr,0,&r.cs,0,0));
+        r.cs.apply(r.w);
+        assert(r.health(ship)==90.0f && !live(r.w,bolt) && r.events().size()==1);
+    }
+    {
+        // Command budget exhaustion stays visible.
+        Range r;
+        r.classes(1);
+        r.ship(0,Vec3{0,0,0},1);
+        for(int i=0;i<10;++i) r.shot(Vec3{0.1f*float(i),0,0},Vec3{0,0,0},1.0f,0);
+        r.build();
+        r.cs.limit=5;
+        assert(r.impact({0.0f,4.0f}) && r.cs.overflowed());
+        r.cs.discard();
+    }
+    std::puts("impacts: one hit per projectile across classes");
+}
+
+// Swept collision (E8): contacts between samples, earliest first.
+static void sweeps(){
+    auto one=[](Vec3 shot_at,Vec3 shot_v,Vec3 ship_at,Vec3 ship_v,float radius,float vmax,float dt){
+        Range r;
+        r.classes(1);
+        Id ship=r.ship(0,ship_at,1,ship_v);
+        Id bolt=r.shot(shot_at,shot_v,10.0f,0);
+        r.build();
+        assert(r.sweep({vmax,radius},dt));
+        r.cs.apply(r.w);
+        auto ev=r.events();
+        return std::make_tuple(r.health(ship)<100.0f,!live(r.w,bolt),ev);
+    };
+    // 15 m in one step through a 12 m diameter target, both endpoints outside it.
+    auto [hit,gone,ev]=one(Vec3{-7.5f,0,0},Vec3{150,0,0},Vec3{0,0,0},Vec3{0,0,0},6.0f,0.0f,0.1f);
+    assert(hit && gone && ev.size()==1 && std::fabs(ev[0].x+6.0f)<1e-4f);
+    // The same path missed by an endpoint-only check.
+    {
+        Range r;
+        r.classes(1);
+        Id ship=r.ship(0,Vec3{0,0,0},1);
+        r.shot(Vec3{-7.5f,0,0},Vec3{150,0,0},10.0f,0);
+        r.build();
+        assert(r.impact({0.0f,6.0f}));
+        r.cs.apply(r.w);
+        assert(r.health(ship)==100.0f);
+    }
+    // A moving target: it crosses the path during the step.
+    auto [hit2,gone2,ev2]=one(Vec3{-20,0,0},Vec3{200,0,0},Vec3{0,-30,0},Vec3{0,300,0},2.0f,300.0f,0.1f);
+    assert(hit2 && gone2 && ev2.size()==1);
+    // The same target at rest is missed.
+    auto [hit3,gone3,ev3]=one(Vec3{-20,0,0},Vec3{200,0,0},Vec3{0,-30,0},Vec3{0,0,0},2.0f,300.0f,0.1f);
+    assert(!hit3 && !gone3 && ev3.empty());
+    // A near miss passes 6.01 from the center of a radius 6 target.
+    auto [hit4,gone4,ev4]=one(Vec3{-7.5f,6.01f,0},Vec3{150,0,0},Vec3{0,0,0},Vec3{0,0,0},6.0f,0.0f,0.1f);
+    assert(!hit4 && !gone4);
+    // Initial overlap and zero relative velocity: contact at time 0.
+    auto [hit5,gone5,ev5]=one(Vec3{1,0,0},Vec3{50,0,0},Vec3{0,0,0},Vec3{50,0,0},2.0f,50.0f,0.1f);
+    assert(hit5 && gone5 && ev5.size()==1 && ev5[0].x==1.0f);
+    // Zero relative velocity apart: no contact.
+    auto [hit6,gone6,ev6]=one(Vec3{5,0,0},Vec3{50,0,0},Vec3{0,0,0},Vec3{50,0,0},2.0f,50.0f,0.1f);
+    assert(!hit6 && !gone6);
+    {
+        // Two contacts on one path: the earlier one wins, wherever its grid is.
+        Range r;
+        r.classes(2);
+        Id near_ship=r.ship(1,Vec3{-2,0,0},1), far_ship=r.ship(0,Vec3{4,0,0},1);
+        r.shot(Vec3{-10,0,0},Vec3{200,0,0},10.0f,0);
+        r.build();
+        assert(r.sweep({0.0f,1.0f,1.0f},0.1f));
+        r.cs.apply(r.w);
+        assert(r.health(near_ship)==90.0f && r.health(far_ship)==100.0f);
+    }
+    std::puts("sweeps: continuous contacts");
+}
+
+// Cross-entity reads (E7): Lookup and the gather kernels.
+static void lookups(){
+    World w;
+    int p=w.define(V3), target=w.define(I64), out=w.define(V3), ok=w.define(I32), other=w.define(TAG);
+    Id a=w.spawn(bit(p)), b=w.spawn(bit(p)|bit(other)), bare=w.spawn(bit(other));
+    const Vec3 pa{1,2,3}, pb{4,5,6};
+    w.put(a,p,&pa); w.put(b,p,&pb);
+    Id dead=w.spawn(bit(p));
+    w.erase(dead);
+    const Id refs[]={b,a,dead,bare,0,a};
+    std::vector<Id> seekers;
+    for(Id ref : refs) {
+        Id s=w.spawn(bit(target)|bit(out)|bit(ok));
+        w.put(s,target,&ref);
+        seekers.push_back(s);
+    }
+    // Bulk gather in requester order.
+    Vec3 values[6];
+    int32_t valid[6];
+    assert(w.gather(refs,6,p,values,valid)==3);
+    assert(valid[0]==1 && values[0].x==4 && valid[1]==1 && values[1].z==3 && !valid[2] && !valid[3] && !valid[4] &&
+           valid[5]==1 && values[2].x==0 && values[3].y==0);
+    assert(w.gather(refs,6,other,values,valid)==-1);
+    // The native gather kernel.
+    int f[]={target,out,ok}, look[]={p};
+    const int k=Registry::get().find("gather_vec3");
+    assert(run_native(w,k,f,3,0,0,0.0f,Params{},Grids{},nullptr,0,nullptr,0,0,nullptr,look,1));
+    for(size_t i=0;i<seekers.size();++i) {
+        Vec3 v{}; int32_t flag=-1;
+        w.get(seekers[i],out,&v); w.get(seekers[i],ok,&flag);
+        assert(flag==valid[i] && v.x==values[i].x && v.y==values[i].y && v.z==values[i].z);
+    }
+    // A kernel cannot look up a column it writes, and kinds and counts must match.
+    int self[]={out};
+    assert(!run_native(w,k,f,3,0,0,0.0f,Params{},Grids{},nullptr,0,nullptr,0,0,nullptr,self,1));
+    assert(!run_native(w,k,f,3,0,0,0.0f,Params{},Grids{},nullptr,0,nullptr,0,0,nullptr,f,1));
+    assert(!run_native(w,k,f,3,0,0,0.0f,Params{},Grids{},nullptr,0,nullptr,0,0));
+    std::puts("lookups: gathers by token in requester order");
+}
+
+// Roll in the transform generator (E5).
+static void rolled(){
+    World w;
+    int p=w.define(V3), d=w.define(V3), roll=w.define(F32), s=w.define(F32), flat=w.define(V2);
+    auto make=[&](Vec3 dir,float r){
+        Id id=w.spawn(bit(p)|bit(d)|bit(roll)|bit(s));
+        const Vec3 at{1,2,3};
+        const float k=2.0f;
+        w.put(id,p,&at); w.put(id,d,&dir); w.put(id,roll,&r); w.put(id,s,&k);
+        return id;
+    };
+    make(Vec3{0,0,-1},0.0f);
+    float plain[12], zero[12];
+    assert(w.transforms(p,0,0,plain,12,-1,d,s) && w.transforms(p,0,0,zero,12,-1,d,s,1.0f,nullptr,0,0.0f,nullptr,roll));
+    // Zero roll gives the same values (a zero may change sign; omitting roll is the bit-exact path).
+    for(int i=0;i<12;++i) assert(plain[i]==zero[i]);
+    auto row=[&](Vec3 dir,float r,float *o){
+        World one;
+        int pp=one.define(V3), dd=one.define(V3), rr=one.define(F32);
+        Id id=one.spawn(bit(pp)|bit(dd)|bit(rr));
+        const Vec3 at{0,0,0};
+        one.put(id,pp,&at); one.put(id,dd,&dir); one.put(id,rr,&r);
+        assert(one.transforms(pp,0,0,o,12,-1,dd,-1,1.0f,nullptr,0,0.0f,nullptr,rr));
+    };
+    float o[12];
+    // Facing -Z (identity basis), a quarter turn: x' = y, y' = -x.
+    row(Vec3{0,0,-1},1.5707963267948966f,o);
+    auto near0=[](float a,float b){ return std::fabs(a-b)<1e-6f; };
+    // Row-major 3x4: column x is (o[0], o[4], o[8]), y is (o[1], o[5], o[9]).
+    assert(near0(o[0],0) && near0(o[4],1) && near0(o[8],0) && near0(o[1],-1) && near0(o[5],0) && near0(o[9],0));
+    // Near-vertical and degenerate facing stay orthonormal.
+    for(Vec3 dir : {Vec3{0,1,0},Vec3{1e-7f,-1,0},Vec3{0,0,0}}) {
+        row(dir,0.7f,o);
+        const float x[3]={o[0],o[4],o[8]}, y[3]={o[1],o[5],o[9]}, z[3]={o[2],o[6],o[10]};
+        auto dotp=[](const float *a,const float *b){ return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
+        assert(near0(dotp(x,x),1) && near0(dotp(y,y),1) && near0(dotp(z,z),1) &&
+               std::fabs(dotp(x,y))<1e-6f && std::fabs(dotp(x,z))<1e-6f && std::fabs(dotp(y,z))<1e-6f);
+    }
+    // Roll needs 3D, facing and an F32 column.
+    Id f2=w.spawn(bit(flat));
+    (void)f2;
+    float two[8];
+    assert(!w.transforms(flat,0,0,two,8,-1,-1,-1,1.0f,nullptr,0,0.0f,nullptr,roll));
+    assert(!w.transforms(p,0,0,plain,12,-1,-1,-1,1.0f,nullptr,0,0.0f,nullptr,roll));
+    assert(!w.transforms(p,0,0,plain,12,-1,d,-1,1.0f,nullptr,0,0.0f,nullptr,d));
+    // Culling to nothing keeps zero rows.
+    const float away[4]={1,0,0,-1000};
+    size_t kept=7;
+    assert(w.transforms(p,0,0,plain,12,-1,d,s,1.0f,away,1,0.0f,&kept,roll) && kept==0);
+    std::puts("roll: transforms");
+}
+
+// The death event with token, position and velocity.
+static void full_deaths(){
+    World w;
+    int hp=w.define(F32), p=w.define(V2), v=w.define(V2);
+    CommandState cs;
+    Channel ch;
+    ch.fields=3; ch.kinds[0]=I64; ch.kinds[1]=V2; ch.kinds[2]=V2;
+    cs.channels.push_back(ch);
+    Slot e; e.kind=EVENT_SLOT; e.target=0; cs.slots.push_back(e);
+    Id doomed=w.spawn(bit(hp)|bit(p)|bit(v)), fine=w.spawn(bit(hp)|bit(p)|bit(v));
+    const float zero=0, full=1;
+    const Vec2 at{3,4}, vel{5,6};
+    w.put(doomed,hp,&zero); w.put(doomed,p,&at); w.put(doomed,v,&vel); w.put(fine,hp,&full);
+    int f[]={hp,p,v};
+    assert(run_native(w,Registry::get().find("die_full_vec2"),f,3,0,0,0.0f,Params{},Grids{},nullptr,0,&cs,0,1));
+    cs.apply(w);
+    const Channel &c=cs.channels[0];
+    Id who; Vec2 where, how;
+    assert(c.ready_rows==1);
+    std::memcpy(&who,c.ready[0].data(),8); std::memcpy(&where,c.ready[1].data(),8); std::memcpy(&how,c.ready[2].data(),8);
+    assert(who==doomed && where.x==3 && how.y==6 && !live(w,doomed) && live(w,fine));
+}
+
 int main(){
     parity(true); parity(false); churn(); natives(); bulk(); presentation(); grids(); separation(); resources(); culling();
     commands();
-    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling, commands");
+    nearest(); grid_profile(); impacts(); sweeps(); lookups(); rolled(); full_deaths();
+    puts("Native PASS: 2 x 600 steps, FMA control, 30000 structural operations, native kernels, bulk operations, transforms, grids, resources, culling, commands, nearest selection, grid counters, impacts, sweeps, lookups, roll, death events");
 }
